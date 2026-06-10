@@ -70,3 +70,23 @@
 [2m22:20:22[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
 [2m22:20:50[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
 [2m22:21:05[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/style.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m changed tsconfig file detected: E:/AnnotationTool_Frontend/tsconfig.app.json - Clearing cache and forcing full-reload to ensure TypeScript is compiled with updated config values.
+[2m11:13:42[22m [36m[1m[vite][22m[39m changed tsconfig file detected: E:/AnnotationTool_Frontend/tsconfig.json - Clearing cache and forcing full-reload to ensure TypeScript is compiled with updated config values.
+[2m11:13:42[22m [36m[1m[vite][22m[39m [32mvite.config.ts changed, restarting server...[39m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2mindex.html[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/App.vue?vue&type=style&index=0&scoped=7a7a37b1&lang.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue, /src/components/CorpusPanel.vue?vue&type=style&index=0&scoped=cbb1580c&lang.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/TagBadge.vue, /src/components/TagBadge.vue?vue&type=style&index=0&scoped=912b1792&lang.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/WarningsPanel.vue, /src/components/WarningsPanel.vue?vue&type=style&index=0&scoped=bddf4915&lang.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/main.ts[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/data/data_complete/mock.json[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/data/data_complete/mockCorpus.json[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/parsers/corpusNormalizer.ts[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/parsers/corpusValidator.ts[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/parsers/linguisticParser.ts[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/parsers/timeParser.ts[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mpage reload [39m[2msrc/stores/corpusStore.ts[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/style.css[22m
+[2m11:13:42[22m [36m[1m[vite][22m[39m server restarted.
