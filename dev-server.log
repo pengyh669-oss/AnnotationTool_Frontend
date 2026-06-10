@@ -1,0 +1,72 @@
+
+> annotationtool-frontend@0.0.0 dev
+> vite --host 127.0.0.1
+
+
+  [32m[1mVITE[22m v7.3.5[39m  [2mready in [0m[1m378[22m[2m[0m ms[22m
+
+  [32m➜[39m  [1mLocal[22m:   [36mhttp://127.0.0.1:[1m5173[22m/[39m
+[2m19:35:37[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
+[2m20:48:13[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/App.vue?vue&type=style&index=0&scoped=7a7a37b1&lang.css[22m
+[2m20:49:50[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
+[2m20:49:50[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
+[2m20:50:25[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue, /src/components/CorpusPanel.vue?vue&type=style&index=0&scoped=cbb1580c&lang.css[22m
+[2m20:50:25[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue, /src/components/CorpusPanel.vue?vue&type=style&index=0&scoped=cbb1580c&lang.css[22m
+[2m20:51:11[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
+[2m20:51:11[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
+[2m20:51:30[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/TagBadge.vue, /src/components/TagBadge.vue?vue&type=style&index=0&scoped=912b1792&lang.css[22m
+[2m20:51:30[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/TagBadge.vue, /src/components/TagBadge.vue?vue&type=style&index=0&scoped=912b1792&lang.css[22m
+[2m20:52:00[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/WarningsPanel.vue, /src/components/WarningsPanel.vue?vue&type=style&index=0&scoped=bddf4915&lang.css[22m
+[2m20:52:01[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/WarningsPanel.vue, /src/components/WarningsPanel.vue?vue&type=style&index=0&scoped=bddf4915&lang.css[22m
+[2m20:52:16[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/style.css[22m
+[2m21:13:06[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
+[2m21:13:42[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue[22m
+[2m21:15:44[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m21:15:44[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue, /src/components/CorpusPanel.vue?vue&type=style&index=0&scoped=cbb1580c&lang.css[22m
+[2m21:15:45[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
+[2m21:15:45[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/WarningsPanel.vue, /src/components/WarningsPanel.vue?vue&type=style&index=0&scoped=bddf4915&lang.css[22m
+[2m21:15:45[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m21:18:20[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:18:36[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:19:43[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
+[2m21:20:05[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue[22m
+[2m21:20:05[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue[22m
+[2m21:20:05[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/WarningsPanel.vue[22m
+[2m21:20:36[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:23:07[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:23:24[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:33:49[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/TagBadge.vue[22m
+[2m21:34:19[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:34:36[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:34:36[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m21:34:52[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
+[2m21:35:07[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue[22m
+[2m21:35:07[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/WarningsPanel.vue[22m
+[2m21:35:25[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue[22m
+[2m21:35:25[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:44:05[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue[22m
+[2m21:57:02[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m21:57:27[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/TagBadge.vue[22m
+[2m21:57:49[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:58:13[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
+[2m21:58:34[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m21:58:34[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue[22m
+[2m22:05:39[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:05:39[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:08:08[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:10:49[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:11:24[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:11:25[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:11:48[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:11:48[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:12:57[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:12:57[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:13:08[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:13:08[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:14:29[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/components/AudioWaveform.vue, /src/components/WarningsPanel.vue, /src/components/CorpusPanel.vue, /src/components/CorpusLine.vue[22m
+[2m22:15:11[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue[22m
+[2m22:19:22[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/App.vue, /src/App.vue?vue&type=style&index=0&scoped=7a7a37b1&lang.css[22m
+[2m22:19:48[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusPanel.vue, /src/components/CorpusPanel.vue?vue&type=style&index=0&scoped=cbb1580c&lang.css[22m
+[2m22:20:22[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/CorpusLine.vue, /src/components/CorpusLine.vue?vue&type=style&index=0&scoped=52d985f0&lang.css[22m
+[2m22:20:50[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/components/AudioWaveform.vue, /src/components/AudioWaveform.vue?vue&type=style&index=0&scoped=b357f131&lang.css[22m
+[2m22:21:05[22m [36m[1m[vite][22m[39m [90m[2m(client)[22m[39m [32mhmr update [39m[2m/src/style.css[22m
