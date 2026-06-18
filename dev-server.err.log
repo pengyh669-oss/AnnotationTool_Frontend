@@ -1,0 +1,93 @@
+[2m11:21:13[22m [31m[1m[vite][22m[39m [31m[2m(client)[22m[39m Pre-transform error: Failed to parse source for import analysis because the content contains invalid JS syntax. Install @vitejs/plugin-vue to handle .vue files.
+  Plugin: [35mvite:import-analysis[39m
+  File: [36mE:/AnnotationTool_Frontend/src/App.vue[39m:21:9
+[33m  22 |  
+  23 |  <template>
+  24 |    <div class="app">
+     |         ^
+  25 |      <header class="app-bar">
+  26 |        <div class="title-group">[39m
+[2m11:21:13[22m [31m[1m[vite][22m[39m [31mInternal server error: Failed to parse source for import analysis because the content contains invalid JS syntax. Install @vitejs/plugin-vue to handle .vue files.[39m
+  Plugin: [35mvite:import-analysis[39m
+  File: [36mE:/AnnotationTool_Frontend/src/App.vue[39m:21:9
+[33m  22 |  
+  23 |  <template>
+  24 |    <div class="app">
+     |         ^
+  25 |      <header class="app-bar">
+  26 |        <div class="title-group">[39m
+      at TransformPluginContext._formatLog (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29079:43)
+      at TransformPluginContext.error (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29076:14)
+      at TransformPluginContext.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:27162:10)
+      at async EnvironmentPluginContainer.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:28877:14)
+      at async loadAndTransform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:22746:26)
+      at async viteTransformMiddleware (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:24622:20)
+[2m12:38:05[22m [31m[1m[vite][22m[39m [31m[2m(client)[22m[39m Pre-transform error: Failed to parse source for import analysis because the content contains invalid JS syntax. Install @vitejs/plugin-vue to handle .vue files.
+  Plugin: [35mvite:import-analysis[39m
+  File: [36mE:/AnnotationTool_Frontend/src/App.vue[39m:21:9
+[33m  22 |  
+  23 |  <template>
+  24 |    <div class="app">
+     |         ^
+  25 |      <header class="app-bar">
+  26 |        <div class="title-group">[39m
+[2m12:38:05[22m [31m[1m[vite][22m[39m [31mInternal server error: Failed to parse source for import analysis because the content contains invalid JS syntax. Install @vitejs/plugin-vue to handle .vue files.[39m
+  Plugin: [35mvite:import-analysis[39m
+  File: [36mE:/AnnotationTool_Frontend/src/App.vue[39m:21:9
+[33m  22 |  
+  23 |  <template>
+  24 |    <div class="app">
+     |         ^
+  25 |      <header class="app-bar">
+  26 |        <div class="title-group">[39m
+      at TransformPluginContext._formatLog (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29079:43)
+      at TransformPluginContext.error (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29076:14)
+      at TransformPluginContext.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:27162:10)
+      at async EnvironmentPluginContainer.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:28877:14)
+      at async loadAndTransform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:22746:26)
+      at async viteTransformMiddleware (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:24622:20)
+[2m12:55:48[22m [31m[1m[vite][22m[39m [31mInternal server error: Failed to parse source for import analysis because the content contains invalid JS syntax. Install @vitejs/plugin-vue to handle .vue files.[39m
+  Plugin: [35mvite:import-analysis[39m
+  File: [36mE:/AnnotationTool_Frontend/src/App.vue[39m:21:9
+[33m  22 |  
+  23 |  <template>
+  24 |    <div class="app">
+     |         ^
+  25 |      <header class="app-bar">
+  26 |        <div class="title-group">[39m
+      at TransformPluginContext._formatLog (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29079:43)
+      at TransformPluginContext.error (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29076:14)
+      at TransformPluginContext.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:27162:10)
+      at async EnvironmentPluginContainer.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:28877:14)
+      at async loadAndTransform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:22746:26)
+      at async viteTransformMiddleware (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:24622:20)
+[2m12:55:56[22m [31m[1m[vite][22m[39m [31mInternal server error: Failed to parse source for import analysis because the content contains invalid JS syntax. Install @vitejs/plugin-vue to handle .vue files.[39m
+  Plugin: [35mvite:import-analysis[39m
+  File: [36mE:/AnnotationTool_Frontend/src/components/CorpusPanel.vue[39m:79:9
+[33m  80 |  
+  81 |  <template>
+  82 |    <section class="corpus-panel" aria-label="语料列表" @scroll.passive="pauseAutoScroll">
+     |                                                                   ^
+  83 |      <div class="search-row">
+  84 |        <div class="search-control">[39m
+      at TransformPluginContext._formatLog (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29079:43)
+      at TransformPluginContext.error (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29076:14)
+      at TransformPluginContext.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:27162:10)
+      at async EnvironmentPluginContainer.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:28877:14)
+      at async loadAndTransform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:22746:26)
+[2m12:55:56[22m [31m[1m[vite][22m[39m [31mInternal server error: Failed to resolve import "@/parsers/linguisticParser" from "src/parsers/corpusNormalizer.ts". Does the file exist?[39m
+  Plugin: [35mvite:import-analysis[39m
+  File: [36mE:/AnnotationTool_Frontend/src/parsers/corpusNormalizer.ts[39m:8:36
+[33m  1  |  import { parseLinguisticText } from "@/parsers/linguisticParser";
+     |                                       ^
+  2  |  import { parseTimepointCodeToSeconds, parseTimeToSeconds } from "@/parsers/timeParser";
+  3  |  function makeWarning(corpusId, line, type, message) {[39m
+      at TransformPluginContext._formatLog (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29079:43)
+      at TransformPluginContext.error (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:29076:14)
+      at normalizeUrl (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:27199:18)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:27257:32
+      at async Promise.all (index 0)
+      at async TransformPluginContext.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:27225:4)
+      at async EnvironmentPluginContainer.transform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:28877:14)
+      at async loadAndTransform (file:///E:/AnnotationTool_Frontend/node_modules/vite/dist/node/chunks/config.js:22746:26)

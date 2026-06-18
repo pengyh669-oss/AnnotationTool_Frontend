@@ -4,25 +4,6 @@ import { normalizeCorpus } from '@/parsers/corpusNormalizer'
 import { parseLinguisticText } from '@/parsers/linguisticParser'
 import { collectCorpusWarnings } from '@/parsers/corpusValidator'
 
-function normalizeAnnotationLabels(
-  annotation: string | string[] | null,
-  cleanText: string,
-): string[] {
-  if (annotation === null) return []
-  if (Array.isArray(annotation)) return annotation.map(item => String(item))
-
-  const trimmed = annotation.trim()
-  if (!trimmed) return []
-
-  const separated = trimmed.split(/[\s,，;；|/]+/).filter(Boolean)
-  if (separated.length > 1) return separated
-
-  const annotationChars = Array.from(trimmed)
-  if (annotationChars.length === Array.from(cleanText).length) return annotationChars
-
-  return [trimmed]
-}
-
 export const useCorpusStore = defineStore('corpus', {
   state: () => ({
     turns: [] as ParsedCorpusTurn[],
@@ -76,7 +57,6 @@ export const useCorpusStore = defineStore('corpus', {
 
       turn.rawText = rawText
       turn.cleanText = parsed.cleanText
-      turn.annotationLabels = normalizeAnnotationLabels(turn.annotation, parsed.cleanText)
       turn.tags = parsed.tags
       turn.warnings = parsed.warnings
       turn.status = parsed.warnings.length > 0 ? 'problem' : turn.status
@@ -88,6 +68,20 @@ export const useCorpusStore = defineStore('corpus', {
       this.problemIds = this.turns
         .filter(item => item.warnings.length > 0)
         .map(item => item.id)
+      this.hasUnsavedChanges = true
+    },
+
+    updateSpeaker(turnId: string, speaker: string | null) {
+      const turn = this.turns.find(item => item.id === turnId)
+      if (!turn) return
+
+      turn.speaker = speaker
+      turn.resolvedSpeaker = speaker
+
+      if (!this.dirtyIds.includes(turnId)) {
+        this.dirtyIds.push(turnId)
+      }
+
       this.hasUnsavedChanges = true
     },
 

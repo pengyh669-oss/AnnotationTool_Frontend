@@ -6,15 +6,16 @@ import type {
   RawCorpusTurnGroup,
 } from '@/types/corpus'
 import { parseLinguisticText } from '@/parsers/linguisticParser'
-import { parseTimepointCodeToSeconds, parseTimeToSeconds } from '@/parsers/timeParser'
+import { parseTimeToSeconds } from '@/parsers/timeParser'
 
-interface NormalizedRawLine extends RawCorpusLine {
+interface NormalizedRawLine {
+  line: number
   time: string | null
   speaker: string | null
   turnId: string | null
+  text: string
   contentIndex: number | null
   startTimeOverride: number | null
-  annotation: string | string[] | null
 }
 
 function makeWarning(
@@ -35,51 +36,19 @@ function isTurnGroup(item: RawCorpusLine | RawCorpusTurnGroup): item is RawCorpu
   return 'contents' in item && Array.isArray(item.contents)
 }
 
-function pickAnnotation(
-  item: {
-    annotation?: string | string[] | null
-    annoation?: string | string[] | null
-  },
-): string | string[] | null {
-  return item.annotation ?? item.annoation ?? null
-}
-
-function normalizeAnnotationLabels(
-  annotation: string | string[] | null,
-  cleanText: string,
-): string[] {
-  if (annotation === null) return []
-
-  if (Array.isArray(annotation)) {
-    return annotation.map(item => String(item))
-  }
-
-  const trimmed = annotation.trim()
-  if (!trimmed) return []
-
-  const separated = trimmed.split(/[\s,，;；|/]+/).filter(Boolean)
-  if (separated.length > 1) return separated
-
-  const annotationChars = Array.from(trimmed)
-  const textChars = Array.from(cleanText)
-  if (annotationChars.length === textChars.length) return annotationChars
-
-  return [trimmed]
-}
-
 function flattenCorpusInput(rawInput: RawCorpusInput): NormalizedRawLine[] {
   if (rawInput.length === 0) return []
 
   const firstItem = rawInput[0]
   if (!isTurnGroup(firstItem)) {
-    return (rawInput as RawCorpusLine[]).map(item => ({
-      ...item,
+    return (rawInput as RawCorpusLine[]).map((item, index) => ({
+      line: item.line ?? index + 1,
       time: item.time ?? null,
       speaker: item.speaker ?? null,
+      text: item.text,
       turnId: null,
       contentIndex: null,
       startTimeOverride: null,
-      annotation: pickAnnotation(item),
     }))
   }
 
@@ -102,7 +71,7 @@ function flattenCorpusInput(rawInput: RawCorpusInput): NormalizedRawLine[] {
     const step = Math.max(availableDuration / contentCount, 0.25)
 
     return group.contents.map((content, contentIndex) => ({
-      line: content.line,
+      line: content.line ?? (groupIndex + 1) * 1000 + contentIndex + 1,
       time: group.time,
       speaker: group.speaker,
       text: content.text,
@@ -110,7 +79,6 @@ function flattenCorpusInput(rawInput: RawCorpusInput): NormalizedRawLine[] {
       contentIndex,
       startTimeOverride:
         groupStartTime === null ? null : groupStartTime + contentIndex * step,
-      annotation: pickAnnotation(content) ?? pickAnnotation(group),
     }))
   })
 }
@@ -127,8 +95,7 @@ export function normalizeCorpus(
 
   const turns = rawLines.map((rawLine): ParsedCorpusTurn => {
     const parsedRawTime = parseTimeToSeconds(rawLine.time)
-    const parsedTimepoint = parseTimepointCodeToSeconds(rawLine.line)
-    const parsedTime = rawLine.startTimeOverride ?? parsedRawTime ?? parsedTimepoint
+    const parsedTime = rawLine.startTimeOverride ?? parsedRawTime
     const parsedText = parseLinguisticText(rawLine.text, rawLine.line)
     const warnings: CorpusWarning[] = [...parsedText.warnings]
 
@@ -148,7 +115,7 @@ export function normalizeCorpus(
           corpusId,
           rawLine.line,
           'TIME_BACKWARD',
-          '当前时间戳早于上一有效时间戳，请检查人工标注。',
+          '当前时间戳早于上一条有效时间戳，请检查数据顺序。',
         ),
       )
     }
@@ -184,8 +151,6 @@ export function normalizeCorpus(
       resolvedSpeaker: rawLine.speaker ?? lastSpeaker,
       rawText: rawLine.text,
       cleanText: parsedText.cleanText,
-      annotation: rawLine.annotation,
-      annotationLabels: normalizeAnnotationLabels(rawLine.annotation, parsedText.cleanText),
       tags: parsedText.tags,
       groupId: currentGroupId,
       status,

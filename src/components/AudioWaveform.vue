@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import WaveSurfer from 'wavesurfer.js'
 import RegionsPlugin from 'wavesurfer.js/dist/plugins/regions.esm.js'
 import { useCorpusStore } from '@/stores/corpusStore'
-import { formatTimepointCode } from '@/parsers/timeParser'
 import type { ParsedCorpusTurn } from '@/types/corpus'
 
 const waveformRef = ref<HTMLDivElement | null>(null)
@@ -16,12 +15,43 @@ const corpusStore = useCorpusStore()
 
 let wavesurfer: WaveSurfer | null = null
 let regions: ReturnType<typeof RegionsPlugin.create> | null = null
+let annotationLoop:
+  | {
+      turnId: string
+      start: number
+      end: number
+      resumeOnStop: boolean
+    }
+  | null = null
 
 const audioUrl = '/audio/mock.WAV'
 const statusText = computed(() => {
   if (audioError.value) return audioError.value
   if (audioReady.value) return '音频已就绪'
   return '等待音频'
+})
+const waveformMarkers = computed(() => {
+  if (duration.value <= 0) return []
+
+  const seen = new Set<string>()
+
+  return corpusStore.turns.flatMap(turn => {
+    if (turn.startTime === null) return []
+
+    const label = turn.rawTime ?? formatTime(turn.startTime)
+    if (seen.has(label)) return []
+    seen.add(label)
+
+    const ratio = Math.min(Math.max(turn.startTime / duration.value, 0), 1)
+
+    return {
+      id: `${label}-${turn.line}`,
+      label,
+      left: `${ratio * 100}%`,
+      edge: ratio < 0.04 ? 'start' : ratio > 0.96 ? 'end' : 'middle',
+      lane: seen.size % 2 === 0 ? 'bottom' : 'top',
+    }
+  })
 })
 
 function formatTime(value: number) {
@@ -44,7 +74,6 @@ function createRegions() {
       id: turn.id,
       start: turn.startTime,
       end: turn.endTime,
-      content: turn.rawTime ?? formatTimepointCode(turn.line),
       drag: false,
       resize: false,
     })
@@ -54,12 +83,46 @@ function createRegions() {
 function jumpToTurn(turn: ParsedCorpusTurn) {
   if (!wavesurfer || turn.startTime === null) return
 
+  annotationLoop = null
   wavesurfer.setTime(turn.startTime)
   void wavesurfer.play()
 }
 
+function startAnnotationLoop(turn: ParsedCorpusTurn) {
+  if (!wavesurfer || turn.startTime === null || turn.endTime === null) return
+  if (turn.endTime <= turn.startTime) return
+
+  annotationLoop = {
+    turnId: turn.id,
+    start: turn.startTime,
+    end: turn.endTime,
+    resumeOnStop: true,
+  }
+
+  wavesurfer.setTime(turn.startTime)
+  void wavesurfer.play()
+}
+
+function stopAnnotationLoop() {
+  if (!wavesurfer || !annotationLoop) return
+
+  const loop = annotationLoop
+  annotationLoop = null
+
+  if (loop.resumeOnStop) {
+    wavesurfer.setTime(loop.end)
+    void wavesurfer.play()
+  }
+}
+
 function togglePlayback() {
   if (!wavesurfer || !audioReady.value) return
+  if (annotationLoop && isPlaying.value) {
+    annotationLoop.resumeOnStop = false
+  } else if (annotationLoop) {
+    annotationLoop.resumeOnStop = true
+    wavesurfer.setTime(annotationLoop.start)
+  }
   wavesurfer.playPause()
 }
 
@@ -80,10 +143,21 @@ function updatePlaybackTime(time: number) {
   duration.value = Number.isFinite(safeDuration) ? safeDuration : 0
   currentTime.value = duration.value > 0 ? Math.min(safeTime, duration.value) : safeTime
   corpusStore.setActiveTurnByTime(currentTime.value)
+
+  if (
+    wavesurfer &&
+    annotationLoop &&
+    currentTime.value >= annotationLoop.end
+  ) {
+    wavesurfer.setTime(annotationLoop.start)
+    void wavesurfer.play()
+  }
 }
 
 defineExpose({
   jumpToTurn,
+  startAnnotationLoop,
+  stopAnnotationLoop,
 })
 
 onMounted(() => {
@@ -96,7 +170,7 @@ onMounted(() => {
     waveColor: '#080808',
     progressColor: '#2f7fd3',
     cursorColor: 'transparent',
-    height: 58,
+    height: 72,
     barGap: 0,
     barWidth: 1,
     barRadius: 0,
@@ -165,20 +239,6 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="audio-waveform">
-    <div class="media-preview" aria-label="媒体预览">
-      <div class="media-room">
-        <div class="frame frame-left"></div>
-        <div class="frame frame-right"></div>
-        <div class="table-line"></div>
-        <div class="speaker speaker-left">
-          <span></span>
-        </div>
-        <div class="speaker speaker-right">
-          <span></span>
-        </div>
-      </div>
-    </div>
-
     <div class="waveform-shell">
       <div class="transport-row">
         <div class="transport-main">
@@ -196,6 +256,7 @@ onBeforeUnmount(() => {
         </div>
         <span class="audio-status" :class="{ error: audioError }">{{ statusText }}</span>
       </div>
+
       <input
         class="progress-slider"
         type="range"
@@ -207,7 +268,21 @@ onBeforeUnmount(() => {
         aria-label="音频时间进度"
         @input="seekToProgress"
       />
-      <div ref="waveformRef" class="waveform"></div>
+
+      <div class="waveform-stage">
+        <div ref="waveformRef" class="waveform"></div>
+        <div v-if="waveformMarkers.length" class="waveform-markers" aria-hidden="true">
+          <span
+            v-for="marker in waveformMarkers"
+            :key="marker.id"
+            class="waveform-marker"
+            :class="[marker.edge, marker.lane]"
+            :style="{ left: marker.left }"
+          >
+            {{ marker.label }}
+          </span>
+        </div>
+      </div>
     </div>
   </section>
 </template>
@@ -215,105 +290,14 @@ onBeforeUnmount(() => {
 <style scoped>
 .audio-waveform {
   width: 100%;
-  overflow: hidden;
   border-bottom: 1px solid rgb(36 42 54 / 12%);
   background: #fff;
-  padding: 0;
   box-shadow: 0 8px 20px rgb(36 42 54 / 7%);
-}
-
-.media-preview {
-  display: flex;
-  height: clamp(190px, 27vh, 310px);
-  align-items: stretch;
-  justify-content: center;
-  overflow: hidden;
-  border-bottom: 1px solid rgb(36 42 54 / 16%);
-  background:
-    linear-gradient(90deg, rgb(0 0 0 / 8%), transparent 14%, transparent 86%, rgb(0 0 0 / 8%)),
-    #eef0ec;
-}
-
-.media-room {
-  position: relative;
-  width: min(840px, 100%);
-  height: 100%;
-  overflow: hidden;
-  background:
-    linear-gradient(180deg, rgb(255 255 255 / 48%), transparent 55%),
-    linear-gradient(90deg, #e9ece6, #f6f5ef 47%, #e3e8e0);
-}
-
-.frame {
-  position: absolute;
-  top: 18px;
-  width: 94px;
-  height: 84px;
-  border: 8px solid #6c5a3d;
-  background:
-    linear-gradient(135deg, rgb(58 86 63 / 28%), transparent 42%),
-    #d7d3bd;
-  box-shadow: inset 0 0 0 2px rgb(255 255 255 / 34%), 0 5px 14px rgb(42 36 24 / 20%);
-}
-
-.frame-left {
-  left: 20%;
-}
-
-.frame-right {
-  right: 23%;
-}
-
-.table-line {
-  position: absolute;
-  right: -4%;
-  bottom: 5%;
-  left: -4%;
-  height: 24%;
-  border-top: 3px solid #d5d4cc;
-  background: linear-gradient(180deg, #faf9f2, #efeee5);
-}
-
-.speaker {
-  position: absolute;
-  bottom: 12%;
-  width: 148px;
-  height: 166px;
-  border-radius: 70px 70px 18px 18px;
-  background:
-    radial-gradient(circle at 50% 28%, #242832 0 26px, transparent 27px),
-    linear-gradient(180deg, #d9ded6 0 46%, #c7cec5 47% 100%);
-  filter: contrast(92%) saturate(86%);
-}
-
-.speaker span {
-  position: absolute;
-  top: 64px;
-  left: 28px;
-  width: 92px;
-  height: 96px;
-  border-radius: 24px 24px 14px 14px;
-  background: #d7dcd3;
-}
-
-.speaker-left {
-  left: 26%;
-  transform: translateX(-50%);
-}
-
-.speaker-right {
-  right: 26%;
-  transform: translateX(50%) scaleX(-1);
-  background:
-    radial-gradient(circle at 50% 28%, #20242b 0 25px, transparent 26px),
-    linear-gradient(180deg, #bec7d5 0 46%, #aeb9ca 47% 100%);
 }
 
 .waveform-shell {
   position: relative;
   width: 100%;
-  overflow: hidden;
-  border-top: 1px solid #eef0f3;
   background: #fff;
 }
 
@@ -322,7 +306,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 9px 14px 0;
+  padding: 10px 16px 0;
 }
 
 .transport-main {
@@ -355,9 +339,9 @@ onBeforeUnmount(() => {
 
 .progress-slider {
   display: block;
-  width: calc(100% - 28px);
-  height: 6px;
-  margin: 8px 14px 3px;
+  width: calc(100% - 32px);
+  height: 5px;
+  margin: 8px 16px 2px;
   accent-color: #2f7fd3;
   cursor: pointer;
 }
@@ -367,10 +351,58 @@ onBeforeUnmount(() => {
   opacity: 0.45;
 }
 
+.waveform-stage {
+  position: relative;
+  min-height: 112px;
+  overflow: visible;
+  padding: 20px 0;
+}
+
 .waveform {
+  position: relative;
+  z-index: 1;
   width: 100%;
-  min-height: 58px;
-  padding: 2px 0 0;
+  min-height: 72px;
+  padding: 0;
+}
+
+.waveform-markers {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.waveform-marker {
+  position: absolute;
+  max-width: 52px;
+  overflow: hidden;
+  border-radius: 6px;
+  padding: 1px 4px;
+  background: rgb(255 255 255 / 88%);
+  color: #2f3541;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+.waveform-marker.top {
+  top: 2px;
+}
+
+.waveform-marker.bottom {
+  bottom: 2px;
+}
+
+.waveform-marker.start {
+  transform: translateX(0);
+}
+
+.waveform-marker.end {
+  transform: translateX(-100%);
 }
 
 .audio-status {
@@ -386,27 +418,5 @@ onBeforeUnmount(() => {
 .audio-status.error {
   background: #fff1f0;
   color: #c92a2a;
-}
-
-@media (max-width: 700px) {
-  .media-preview {
-    height: 220px;
-  }
-
-  .frame-left {
-    left: 18%;
-  }
-
-  .frame-right {
-    right: 18%;
-  }
-
-  .speaker-left {
-    left: 30%;
-  }
-
-  .speaker-right {
-    right: 24%;
-  }
 }
 </style>

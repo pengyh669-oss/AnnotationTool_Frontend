@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import AudioWaveform from '@/components/AudioWaveform.vue'
 import CorpusPanel from '@/components/CorpusPanel.vue'
 import { useCorpusStore } from '@/stores/corpusStore'
@@ -14,6 +14,21 @@ const dirtyCount = computed(() => corpusStore.dirtyIds.length)
 onMounted(() => {
   corpusStore.loadCorpus(rawCorpus as RawCorpusInput)
 })
+
+watch(
+  () => corpusStore.editingTurnId,
+  turnId => {
+    if (!turnId) {
+      audioRef.value?.stopAnnotationLoop()
+      return
+    }
+
+    const turn = corpusStore.turns.find(item => item.id === turnId)
+    if (turn) {
+      audioRef.value?.startAnnotationLoop(turn)
+    }
+  },
+)
 
 function handleJumpToTurn(turn: ParsedCorpusTurn) {
   audioRef.value?.jumpToTurn(turn)
@@ -48,7 +63,7 @@ function handleJumpToTurn(turn: ParsedCorpusTurn) {
 <style scoped>
 .app {
   display: flex;
-  height: 100vh;
+  height: 100dvh;
   flex-direction: column;
   background:
     radial-gradient(circle at 16% -8%, rgb(47 127 211 / 10%), transparent 32rem),
@@ -132,8 +147,8 @@ function handleJumpToTurn(turn: ParsedCorpusTurn) {
   min-height: 0;
   flex: 1;
   overflow: hidden;
-  padding: 12px;
-  gap: 14px;
+  padding: 10px;
+  gap: 10px;
 }
 
 @media (max-width: 900px) {

@@ -1,25 +1,19 @@
 export interface RawCorpusLine {
-  line: number
+  line?: number
   time?: string | null
   speaker?: string | null
   text: string
-  annotation?: string | string[] | null
-  annoation?: string | string[] | null
 }
 
 export interface RawCorpusContentLine {
-  line: number
+  line?: number
   text: string
-  annotation?: string | string[] | null
-  annoation?: string | string[] | null
 }
 
 export interface RawCorpusTurnGroup {
   turn_id: string
   time: string | null
   speaker: string | null
-  annotation?: string | string[] | null
-  annoation?: string | string[] | null
   contents: RawCorpusContentLine[]
 }
 
@@ -85,8 +79,6 @@ export interface ParsedCorpusTurn {
   resolvedSpeaker: string | null
   rawText: string
   cleanText: string
-  annotation: string | string[] | null
-  annotationLabels: string[]
   tags: LinguisticTag[]
   groupId: string
   status: CorpusStatus
