@@ -28,7 +28,7 @@ const pauseMap: Record<string, { type: LinguisticTagType; description: string }>
   '(---)': { type: 'longPause', description: '长停顿' },
 }
 
-const uncertainSymbols = new Set(['(si)', '(y)', '(上X)'])
+const uncertainSymbols = new Set(['(si)', '(y)', '(xx)', '(上X)'])
 const prosodyMarkers = new Set(['f', 'ff', 'p', 'all', 'laughing'])
 
 function makeWarning(
@@ -215,6 +215,12 @@ export function parseLinguisticText(rawText: string, line: number): ParseTextRes
       continue
     }
 
+    if (rest.startsWith('?')) {
+      addAttachedTag('glottalStop', '?', '喉塞音', i, i)
+      i += 1
+      continue
+    }
+
     if (rest.startsWith('ʔ')) {
       addAttachedTag('cutoff', 'ʔ', '截断或声门塞音', i, i)
       i += 1
@@ -250,6 +256,9 @@ export function parseLinguisticText(rawText: string, line: number): ParseTextRes
       if (closeIndex > i) {
         const symbol = rawText.slice(i, closeIndex + 1)
         const content = rawText.slice(i + 1, closeIndex)
+        addAttachedTag('uncertain', symbol, `不确定发音：${content}`, i, closeIndex)
+        i = closeIndex + 1
+        continue
         if (/[\u4e00-\u9fff]/.test(content)) {
           appendText(symbol)
           i = closeIndex + 1

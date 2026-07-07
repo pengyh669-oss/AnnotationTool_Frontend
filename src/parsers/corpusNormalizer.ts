@@ -55,21 +55,6 @@ function flattenCorpusInput(rawInput: RawCorpusInput): NormalizedRawLine[] {
   const groups = rawInput as RawCorpusTurnGroup[]
 
   return groups.flatMap((group, groupIndex): NormalizedRawLine[] => {
-    const groupStartTime = parseTimeToSeconds(group.time)
-    const nextGroupStartTime = groups
-      .slice(groupIndex + 1)
-      .map(nextGroup => parseTimeToSeconds(nextGroup.time))
-      .find(nextTime => {
-        return groupStartTime !== null && nextTime !== null && nextTime > groupStartTime
-      })
-
-    const contentCount = Math.max(group.contents.length, 1)
-    const availableDuration =
-      groupStartTime !== null && nextGroupStartTime !== undefined && nextGroupStartTime !== null
-        ? nextGroupStartTime - groupStartTime
-        : contentCount
-    const step = Math.max(availableDuration / contentCount, 0.25)
-
     return group.contents.map((content, contentIndex) => ({
       line: content.line ?? (groupIndex + 1) * 1000 + contentIndex + 1,
       time: group.time,
@@ -77,8 +62,7 @@ function flattenCorpusInput(rawInput: RawCorpusInput): NormalizedRawLine[] {
       text: content.text,
       turnId: group.turn_id,
       contentIndex,
-      startTimeOverride:
-        groupStartTime === null ? null : groupStartTime + contentIndex * step,
+      startTimeOverride: null,
     }))
   })
 }

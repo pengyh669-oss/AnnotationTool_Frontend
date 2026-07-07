@@ -31,17 +31,22 @@ export const useCorpusStore = defineStore('corpus', {
       this.problemIds = this.turns
         .filter(turn => turn.warnings.length > 0)
         .map(turn => turn.id)
-      this.activeTurnId = this.turns[0]?.id ?? null
+      this.activeTurnId = null
     },
 
     setActiveTurnByTime(currentTime: number) {
-      const active = [...this.turns].reverse().find(turn => {
-        if (turn.startTime === null || turn.endTime === null) return false
-        return turn.startTime <= currentTime && currentTime < turn.endTime
-      })
+      const activeStartTime = this.turns.reduce<number | null>((latest, turn) => {
+        if (turn.startTime === null || turn.startTime > currentTime) return latest
+        if (latest === null || turn.startTime > latest) return turn.startTime
+        return latest
+      }, null)
 
-      if (active && active.id !== this.activeTurnId) {
-        this.activeTurnId = active.id
+      const active = activeStartTime === null
+        ? null
+        : this.turns.find(turn => turn.startTime === activeStartTime) ?? null
+
+      if ((active?.id ?? null) !== this.activeTurnId) {
+        this.activeTurnId = active?.id ?? null
       }
     },
 

@@ -34,6 +34,7 @@ export type LinguisticTagType =
   | 'laughter'
   | 'nonverbal'
   | 'breathing'
+  | 'glottalStop'
   | 'uncertain'
   | 'cutoff'
   | 'unknown'

@@ -21,6 +21,9 @@ const draftRows = ref<InlineTextToken[][]>([])
 const leadingAnnotations = ref<string[]>([])
 const trailingAnnotations = ref<string[]>([])
 const draftSpeaker = ref('')
+const copied = ref(false)
+
+let copyTimer: number | undefined
 
 watch(
   () => props.turn.rawText,
@@ -65,7 +68,8 @@ const fallbackAnnotationMatchers: {
   { match: /^\(-\)/, tagType: 'shortPause' },
   { match: /^\(\.\)/, tagType: 'microPause' },
   { match: /^\(\d+(?:\.\d+)?\)/, tagType: 'timedPause' },
-  { match: /^\([a-zA-Z]+\)/, tagType: 'uncertain' },
+  { match: /^\([^)]+\)/, tagType: 'uncertain' },
+  { match: /^\?/, tagType: 'glottalStop' },
   { match: /^::/, tagType: 'elongation' },
   { match: /^:/, tagType: 'elongation' },
   { match: /^\[/, tagType: 'overlap' },
@@ -255,6 +259,25 @@ function handleLineClick() {
     emit('jump', props.turn)
   }
 }
+
+async function copyTurnText() {
+  const text = `${props.turn.resolvedSpeaker || '未标注'}: ${props.turn.rawText}`
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    document.body.appendChild(textarea)
+    textarea.select()
+    document.execCommand('copy')
+    document.body.removeChild(textarea)
+  }
+  copied.value = true
+  if (copyTimer) window.clearTimeout(copyTimer)
+  copyTimer = window.setTimeout(() => {
+    copied.value = false
+  }, 1500)
+}
 </script>
 
 <template>
@@ -270,6 +293,35 @@ function handleLineClick() {
     @click="handleLineClick"
     @dblclick.stop="handleDoubleClick"
   >
+    <span v-if="turn.warnings.length" class="warning-dot" :title="`${turn.warnings.length} 个警告`">
+      {{ turn.warnings.length }}
+    </span>
+
+    <div v-if="!editing" class="quick-actions" @click.stop>
+      <button
+        class="quick-btn"
+        title="复制文本"
+        @click="copyTurnText"
+      >
+        {{ copied ? '已复制' : '复制' }}
+      </button>
+      <button
+        v-if="!annotationMode"
+        class="quick-btn quick-jump"
+        title="跳转到此时刻"
+        @click="emit('jump', turn)"
+      >
+        跳转
+      </button>
+      <button
+        v-if="annotationMode"
+        class="quick-btn quick-edit"
+        title="进入编辑"
+        @click="startAnnotationEdit()"
+      >
+        编辑
+      </button>
+    </div>
     <header class="line-header">
       <div class="identity">
         <span v-if="!compactTime" class="timepoint" :title="`id: ${turn.line}`">
@@ -373,90 +425,68 @@ function handleLineClick() {
 .corpus-line {
   position: relative;
   overflow: hidden;
-  border: 1px solid rgb(36 42 54 / 8%);
-  border-left: 4px solid #9aa7ba;
-  border-radius: 12px;
-  background: rgb(255 255 255 / 96%);
-  padding: 10px 12px;
-  box-shadow: 0 3px 10px rgb(37 47 63 / 4%);
+  border: 1px solid rgb(36 42 54 / 6%);
+  border-left: 3px solid #9aa7ba;
+  border-radius: 0 10px 10px 0;
+  background: #fdfcf9;
+  padding: 12px 16px;
   cursor: pointer;
   transition:
-    border-color 180ms ease,
-    box-shadow 180ms ease,
-    transform 180ms ease;
+    border-color 0.18s ease,
+    box-shadow 0.18s ease,
+    background 0.18s ease;
 }
 
 .corpus-line:hover {
-  border-color: rgb(47 127 211 / 34%);
+  border-color: rgb(47 127 211 / 22%);
   border-left-color: #2f7fd3;
-  box-shadow: 0 8px 20px rgb(37 47 63 / 8%);
-  transform: translateY(-1px);
+  background: #fff;
+  box-shadow: 0 2px 8px rgb(36 42 54 / 5%);
+}
+
+.corpus-line:hover .quick-actions {
+  opacity: 1;
+  visibility: visible;
 }
 
 .corpus-line.active {
-  border-color: #2f7fd3;
+  border-color: rgb(47 127 211 / 30%);
   border-left-color: #2f7fd3;
-  background: #fbfdff;
-  box-shadow:
-    0 0 0 2px rgb(47 127 211 / 14%),
-    0 12px 28px rgb(47 127 211 / 12%);
+  background: #fdfbf6;
+  box-shadow: 0 0 0 2px rgb(47 127 211 / 10%), 0 4px 14px rgb(47 127 211 / 8%);
+  animation: active-pulse 2s ease-in-out infinite;
 }
 
-.corpus-line.speaker-P {
-  border-left-color: #2f7fd3;
+@keyframes active-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px rgb(47 127 211 / 10%), 0 4px 14px rgb(47 127 211 / 8%); }
+  50% { box-shadow: 0 0 0 3px rgb(47 127 211 / 16%), 0 6px 18px rgb(47 127 211 / 12%); }
 }
 
-.corpus-line.speaker-C {
-  border-left-color: #12b886;
-}
-
-.corpus-line.speaker-\7537\32  {
-  border-left-color: #f59f00;
-}
+.corpus-line.speaker-P { border-left-color: #2f7fd3; }
+.corpus-line.speaker-C { border-left-color: #20c997; }
+.corpus-line.speaker-\7537\32  { border-left-color: #f59f00; }
 
 .corpus-line.problem::before {
   position: absolute;
   top: 0;
   right: 0;
   left: 0;
-  height: 3px;
-  background: linear-gradient(90deg, #ff8787, #ffb86c);
+  height: 2px;
+  background: #ffa8a8;
   content: "";
 }
 
-.corpus-line.compact {
-  border-radius: 10px;
-  border-right-color: transparent;
-  border-bottom-color: rgb(36 42 54 / 6%);
-  border-left-width: 3px;
-  border-top-color: transparent;
-  background: rgb(255 255 255 / 78%);
-  box-shadow: none;
-}
-
-.corpus-line.compact:hover {
-  box-shadow: 0 6px 16px rgb(37 47 63 / 7%);
-}
-
-.corpus-line.compact.active {
-  background: #fbfdff;
-  box-shadow: 0 0 0 2px rgb(47 127 211 / 12%);
-}
-
-.corpus-line.annotating {
-  cursor: text;
-}
-
+.corpus-line.annotating { cursor: text; }
 .corpus-line.annotating:hover {
-  border-color: rgb(132 94 247 / 34%);
+  border-color: rgb(132 94 247 / 22%);
   border-left-color: #845ef7;
 }
 
 .line-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   margin-bottom: 8px;
 }
 
@@ -464,28 +494,24 @@ function handleLineClick() {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 7px;
-  color: #6f7888;
-  font-size: 12px;
+  gap: 6px;
+  font-size: 11px;
+  flex-wrap: wrap;
 }
 
 .speaker-name {
   display: inline-flex;
+  align-items: center;
   border-radius: 999px;
-  background: #edf4ff;
-  color: #313846;
-  padding: 2px 7px;
+  padding: 3px 10px;
   font-size: 12px;
-  font-weight: 760;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
-.turn-id {
-  border-radius: 999px;
-  background: #edf2ff;
-  color: #4263eb;
-  padding: 2px 7px;
-  font-weight: 700;
-}
+.corpus-line.speaker-P .speaker-name { background: #e8f2fd; color: #1a5faa; }
+.corpus-line.speaker-C .speaker-name { background: #e6f7ef; color: #0f7a4a; }
+.corpus-line.speaker-\7537\32 .speaker-name { background: #fff6e6; color: #b86e00; }
 
 .timepoint {
   border-radius: 999px;
@@ -493,30 +519,42 @@ function handleLineClick() {
   color: #fff;
   padding: 2px 7px;
   font-variant-numeric: tabular-nums;
-  font-weight: 760;
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.turn-id {
+  border-radius: 999px;
+  background: #e8f0ff;
+  color: #4263eb;
+  padding: 2px 7px;
+  font-weight: 700;
 }
 
 .timing {
-  display: grid;
-  justify-items: end;
-  gap: 2px;
-  color: #8a93a2;
-  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #8b95a5;
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .timing strong {
-  color: #2f3541;
-  font-weight: 680;
+  color: #4f5b6b;
+  font-weight: 600;
 }
 
 .inline-text {
   display: grid;
-  gap: 5px;
-  color: #202837;
+  gap: 3px;
+  color: #1d2430;
   font-size: 15px;
-  font-weight: 620;
+  font-weight: 450;
   line-height: 2;
+  letter-spacing: 0.01em;
 }
 
 .inline-row {
@@ -532,70 +570,36 @@ function handleLineClick() {
   display: inline-flex;
   max-width: 7rem;
   align-items: center;
-  transform: translateY(-1px);
   overflow: hidden;
-  border-radius: 5px;
+  border-radius: 4px;
   margin: 0 2px;
-  padding: 3px 5px;
+  padding: 3px 6px;
   background: #8d96a6;
   color: #fff;
   font-size: 11px;
-  font-weight: 760;
-  line-height: 1;
+  font-weight: 700;
+  line-height: 1.3;
   text-overflow: ellipsis;
   vertical-align: middle;
   white-space: nowrap;
-  box-shadow: 0 3px 8px rgb(26 32 44 / 12%);
+  transform: translateY(-1px);
 }
 
-.tag-overlap {
-  background: #4dabf7;
-}
-
-.tag-latching {
-  background: #20c997;
-}
-
-.tag-elongation {
-  background: #f59f00;
-}
-
-.tag-microPause,
-.tag-shortPause,
-.tag-mediumPause,
-.tag-longPause,
-.tag-timedPause {
-  background: #868e96;
-}
-
-.tag-prosody {
-  background: #845ef7;
-}
-
-.tag-laughter {
-  background: #f06595;
-}
-
-.tag-nonverbal {
-  background: #51cf66;
-}
-
-.tag-breathing,
-.tag-cutoff {
-  background: #15aabf;
-}
-
-.tag-uncertain {
-  background: #ff922b;
-}
-
-.tag-unknown {
-  background: #495057;
-}
+.tag-overlap { background: #4dabf7; }
+.tag-latching { background: #20c997; }
+.tag-elongation { background: #f59f00; }
+.tag-microPause, .tag-shortPause, .tag-mediumPause, .tag-longPause, .tag-timedPause { background: #868e96; }
+.tag-prosody { background: #7950f2; }
+.tag-laughter { background: #e64980; }
+.tag-nonverbal { background: #51cf66; }
+.tag-breathing, .tag-cutoff { background: #15aabf; }
+.tag-glottalStop { background: #e64980; }
+.tag-uncertain { background: #f08c00; }
+.tag-unknown { background: #495057; }
 
 .annotation-editor {
   display: grid;
-  width: min(420px, 100%);
+  width: min(560px, 100%);
   gap: 8px;
   justify-self: start;
 }
@@ -614,7 +618,7 @@ function handleLineClick() {
   min-width: 88px;
   max-width: 160px;
   height: 30px;
-  border: 1px solid #d6e0ec;
+  border: 1px solid #e0d5c4;
   border-radius: 999px;
   outline: 0;
   background: #edf4ff;
@@ -629,10 +633,7 @@ function handleLineClick() {
   box-shadow: 0 0 0 3px rgb(47 127 211 / 16%);
 }
 
-.editable-lines {
-  display: grid;
-  gap: 7px;
-}
+.editable-lines { display: grid; gap: 7px; }
 
 .editable-line {
   display: flex;
@@ -640,9 +641,9 @@ function handleLineClick() {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  border: 1px solid #dbe6f3;
+  border: 1px solid #e8ddcd;
   border-radius: 8px;
-  background: #fbfdff;
+  background: #fdfbf7;
   padding: 5px 6px;
 }
 
@@ -675,21 +676,16 @@ function handleLineClick() {
   padding: 0 7px;
   font-size: 12px;
   font-weight: 760;
-  box-shadow:
-    0 3px 8px rgb(26 32 44 / 12%),
-    0 0 0 1px rgb(255 255 255 / 28%) inset;
 }
 
 .annotation-input:focus {
-  box-shadow:
-    0 0 0 3px rgb(47 127 211 / 20%),
-    0 0 0 1px rgb(255 255 255 / 42%) inset;
+  box-shadow: 0 0 0 3px rgb(47 127 211 / 20%);
 }
 
 .annotation-slot {
   width: 2rem;
-  border: 1px dashed #b9c6d6;
-  background: #eef3f8;
+  border: 1px dashed #cabfac;
+  background: #f3ece0;
   color: #6a7483;
   box-shadow: none;
 }
@@ -716,25 +712,11 @@ function handleLineClick() {
   cursor: pointer;
 }
 
-.text-button {
-  background: #edf2f7;
-  color: #4f5b6b;
-}
+.text-button { background: #f4ede1; color: #4f5b6b; }
+.primary-button { background: #2f7fd3; color: #fff; }
+.primary-button:disabled { background: #aeb8c6; cursor: not-allowed; }
 
-.primary-button {
-  background: #2f7fd3;
-  color: #fff;
-}
-
-.primary-button:disabled {
-  background: #aeb8c6;
-  cursor: not-allowed;
-}
-
-.warnings {
-  margin-top: 7px;
-}
-
+.warnings { margin-top: 7px; }
 .warnings span {
   display: inline-flex;
   border-radius: 999px;
@@ -745,46 +727,65 @@ function handleLineClick() {
   font-weight: 650;
 }
 
-@media (min-width: 960px) {
-  .corpus-line {
-    display: grid;
-    grid-template-columns: minmax(210px, 280px) minmax(0, 1fr);
-    column-gap: 18px;
-    align-items: start;
-  }
+.warning-dot {
+  position: absolute;
+  top: 6px;
+  right: 42px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #f59f00;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 5px;
+  line-height: 1;
+}
 
-  .line-header {
-    grid-column: 1;
-    margin-bottom: 0;
-  }
+.quick-actions {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 3;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.15s ease, visibility 0.15s ease;
+}
 
-  .identity {
-    flex-wrap: wrap;
-    align-content: flex-start;
-  }
+.quick-btn {
+  border: 1px solid rgb(36 42 54 / 10%);
+  border-radius: 6px;
+  background: #fff;
+  color: #4f5b6b;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  white-space: nowrap;
+}
 
-  .timing {
-    flex: none;
-  }
+.quick-btn:hover {
+  background: #f4ede1;
+  color: #1d2430;
+  border-color: rgb(36 42 54 / 20%);
+}
 
-  .inline-text,
-  .annotation-editor,
-  .warnings {
-    grid-column: 2;
-  }
+.quick-btn.quick-jump:hover { background: #edf4ff; color: #2f7fd3; border-color: rgb(47 127 211 / 30%); }
+.quick-btn.quick-edit:hover { background: #f3eeff; color: #7950f2; border-color: rgb(121 80 242 / 30%); }
 
-  .warnings {
-    margin-top: 7px;
-  }
+@media (prefers-reduced-motion: reduce) {
+  .corpus-line.active { animation: none; }
 }
 
 @media (max-width: 720px) {
-  .line-header {
-    align-items: stretch;
-  }
-
-  .identity {
-    flex-wrap: wrap;
-  }
+  .line-header { align-items: stretch; }
+  .identity { flex-wrap: wrap; }
 }
 </style>

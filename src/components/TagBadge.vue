@@ -16,16 +16,15 @@ defineProps<{
 .tag-badge {
   max-width: 5.5rem;
   overflow: hidden;
-  border-radius: 5px;
-  padding: 3px 5px;
+  border-radius: 4px;
+  padding: 2px 5px;
   background: #8d96a6;
   color: #fff;
   font-size: 10px;
-  font-weight: 760;
-  line-height: 1;
+  font-weight: 700;
+  line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
-  box-shadow: 0 3px 8px rgb(26 32 44 / 12%);
 }
 
 .tag-overlap {

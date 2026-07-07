@@ -7,18 +7,18 @@ import type { ParsedCorpusTurn } from '@/types/corpus'
 
 const props = defineProps<{
   onJumpToTurn?: (turn: ParsedCorpusTurn) => void
+  query: string
+  interactionMode: 'play' | 'annotate'
 }>()
 
 const corpusStore = useCorpusStore()
-const query = ref('')
-const interactionMode = ref<'play' | 'annotate'>('play')
 const isAutoScrolling = ref(false)
 const isUserScrolling = ref(false)
 
 let resumeAutoScrollTimer: number | undefined
 
 const filteredTurns = computed(() => {
-  const keyword = query.value.trim().toLowerCase()
+  const keyword = props.query.trim().toLowerCase()
   if (!keyword) return corpusStore.turns
 
   return corpusStore.turns.filter(turn => {
@@ -93,16 +93,8 @@ function scrollActiveTurnIntoView(id: string) {
 }
 
 function handleJump(turn: ParsedCorpusTurn) {
-  if (interactionMode.value !== 'play') return
+  if (props.interactionMode !== 'play') return
   props.onJumpToTurn?.(turn)
-}
-
-function setInteractionMode(mode: 'play' | 'annotate') {
-  interactionMode.value = mode
-
-  if (mode === 'play') {
-    corpusStore.setEditingTurn(null)
-  }
 }
 
 function pauseAutoScroll() {
@@ -130,40 +122,9 @@ watch(
 
 <template>
   <section class="corpus-panel" aria-label="语料列表" @scroll.passive="pauseAutoScroll">
-    <div class="search-row">
-      <div class="mode-switch" aria-label="播放模式与标注模式">
-        <button
-          type="button"
-          :class="{ active: interactionMode === 'play' }"
-          @click="setInteractionMode('play')"
-        >
-          播放模式
-        </button>
-        <button
-          type="button"
-          :class="{ active: interactionMode === 'annotate' }"
-          @click="setInteractionMode('annotate')"
-        >
-          标注模式
-        </button>
-      </div>
-      <div class="search-control">
-        <span>搜索</span>
-        <input
-          v-model="query"
-          class="search-input"
-          type="search"
-          placeholder="字幕、时间戳、说话人、标注"
-        />
-      </div>
-      <span class="result-count">
-        {{ groupedTurns.length }} 组 / {{ filteredTurns.length }} 条
-      </span>
-    </div>
-
     <div v-if="corpusStore.turns.length === 0" class="empty-state">
       <strong>暂无语料</strong>
-      <span>请将 JSON 复制到 src/data/data_complete/mockCorpus.json。</span>
+      <span>请点击右上角上传，分别上传 JSON 标注文件和对应音频。</span>
     </div>
 
     <div v-else class="turn-list">
@@ -189,8 +150,8 @@ watch(
             :key="turn.id"
             :turn="turn"
             :active="turn.id === corpusStore.activeTurnId"
-            :editing="interactionMode === 'annotate' && turn.id === corpusStore.editingTurnId"
-            :annotation-mode="interactionMode === 'annotate'"
+            :editing="props.interactionMode === 'annotate' && turn.id === corpusStore.editingTurnId"
+            :annotation-mode="props.interactionMode === 'annotate'"
             compact-time
             @jump="handleJump"
           />
@@ -205,114 +166,28 @@ watch(
   min-width: 0;
   flex: 1;
   overflow-y: auto;
-  padding: 0 2px 10px;
-  scrollbar-color: #b9c2cf transparent;
-}
-
-.search-row {
-  position: sticky;
-  z-index: 2;
-  top: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-  border: 1px solid rgb(38 46 60 / 8%);
-  border-radius: 10px;
-  background: rgb(255 255 255 / 94%);
-  padding: 6px;
-  box-shadow: 0 6px 18px rgb(37 47 63 / 6%);
-  backdrop-filter: blur(16px);
-}
-
-.mode-switch {
-  display: inline-flex;
-  flex: none;
-  overflow: hidden;
-  border: 1px solid #d6e0ec;
-  border-radius: 8px;
-  background: #eef3f9;
-  padding: 2px;
-}
-
-.mode-switch button {
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #657083;
-  padding: 6px 10px;
-  font-size: 12px;
-  font-weight: 750;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.mode-switch button.active {
-  background: #2f7fd3;
-  color: #fff;
-  box-shadow: 0 4px 10px rgb(47 127 211 / 18%);
-}
-
-.search-control {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  align-items: center;
-  gap: 9px;
-  border-radius: 7px;
-  background: #f3f6fa;
-  padding: 0 10px;
-}
-
-.search-control span {
-  color: #7b8494;
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.search-input {
-  min-width: 0;
-  flex: 1;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: #18202c;
-  padding: 8px 0;
-  font-size: 13px;
-}
-
-.search-input:focus {
-  box-shadow: none;
-}
-
-.result-count {
-  border-radius: 999px;
-  background: #eef3f9;
-  padding: 5px 9px;
-  color: #6b7484;
-  font-size: 12px;
-  font-weight: 650;
-  white-space: nowrap;
+  padding: 0 0 8px;
+  scrollbar-color: #d3c8b8 transparent;
 }
 
 .turn-list {
   display: grid;
-  gap: 8px;
+  gap: 10px;
 }
 
 .time-group {
   overflow: hidden;
-  border: 1px solid rgb(36 42 54 / 8%);
-  border-radius: 14px;
-  background: rgb(255 255 255 / 88%);
-  box-shadow: 0 4px 14px rgb(37 47 63 / 5%);
+  border: 1px solid rgb(36 42 54 / 10%);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgb(36 42 54 / 3%);
 }
 
 .time-group.active {
-  border-color: rgb(47 127 211 / 34%);
+  border-color: rgb(47 127 211 / 28%);
   box-shadow:
-    0 0 0 2px rgb(47 127 211 / 12%),
-    0 10px 24px rgb(47 127 211 / 10%);
+    0 0 0 2px rgb(47 127 211 / 10%),
+    0 4px 14px rgb(47 127 211 / 8%);
 }
 
 .time-group-header {
@@ -320,9 +195,9 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  border-bottom: 1px solid rgb(36 42 54 / 7%);
-  background: linear-gradient(180deg, #f8fafc, #f1f5fa);
-  padding: 8px 12px;
+  border-bottom: 1px solid rgb(36 42 54 / 6%);
+  background: #fdfbf7;
+  padding: 7px 12px;
 }
 
 .time-group-header div {
@@ -350,8 +225,8 @@ watch(
 
 .time-group-lines {
   display: grid;
-  gap: 6px;
-  padding: 8px;
+  gap: 8px;
+  padding: 10px;
 }
 
 .empty-state {
@@ -361,7 +236,7 @@ watch(
   align-items: center;
   justify-content: center;
   gap: 8px;
-  border: 1px dashed #c7ced8;
+  border: 1px dashed #d2c8b6;
   border-radius: 18px;
   background: rgb(255 255 255 / 70%);
   color: #5c6570;
