@@ -29,6 +29,11 @@ const currentAudioUrl = ref('')
 const pendingJsonUpload = ref<UploadedPayload | null>(null)
 const pendingAudioUpload = ref<UploadedPayload | null>(null)
 
+function clearPendingUploads() {
+  pendingJsonUpload.value = null
+  pendingAudioUpload.value = null
+}
+
 onMounted(() => {
   void refreshUploadHistory()
 })
@@ -71,6 +76,7 @@ async function loadJsonSource(filename: string, audioPath = '', audioFilename = 
     currentSource.value = filename
     currentAudioUrl.value = audioPath
     currentAudioSource.value = audioFilename
+    clearPendingUploads()
     showUploader.value = false
     showHistory.value = false
   } catch (err) {
@@ -93,6 +99,7 @@ async function loadHistorySource(item: UploadHistoryItem) {
     currentSource.value = item.filename
     currentAudioUrl.value = item.audioPath
     currentAudioSource.value = item.audioFilename
+    clearPendingUploads()
     showUploader.value = false
     showHistory.value = false
   } catch (err) {
@@ -132,6 +139,9 @@ async function handleJsonUploaded(payload: UploadedPayload) {
 
   sourceError.value = ''
   pendingJsonUpload.value = payload
+  if (!pendingAudioUpload.value) {
+    sourceError.value = 'JSON 已上传，请继续上传对应音频'
+  }
   await tryLoadUploadedPair()
 }
 
@@ -143,12 +153,15 @@ async function handleAudioUploaded(payload: UploadedPayload) {
 
   sourceError.value = ''
   pendingAudioUpload.value = payload
-  currentAudioUrl.value = payload.audioPath
-  currentAudioSource.value = payload.audioFile
+  if (!pendingJsonUpload.value) {
+    sourceError.value = '音频已上传，请继续上传对应 JSON'
+  }
   await tryLoadUploadedPair()
 }
 
 function openUploadPicker() {
+  clearPendingUploads()
+  sourceError.value = ''
   showUploader.value = true
   showHistory.value = false
 }
