@@ -1,6 +1,11 @@
 node_modules
 dist
+out
 .DS_Store
 *.local
 public/data/*
 !public/data/.gitkeep
+storage/
+public/audio/*.WAV
+public/old_audio/uploads/*
+!public/old_audio/uploads/.gitkeep

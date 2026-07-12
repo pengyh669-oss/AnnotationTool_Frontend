@@ -1,37 +1,231 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import AudioWaveform from '@/components/AudioWaveform.vue'
 import CorpusPanel from '@/components/CorpusPanel.vue'
-import FileUploader from '@/components/FileUploader.vue'
 import { useCorpusStore } from '@/stores/corpusStore'
-import { fetchCorpusByPath, fetchCorpusFile, fetchUploadHistory } from '@/services/corpusApi'
-import { commitUploadPair } from '@/services/uploadApi'
+import {
+  defaultAnnotationSymbols,
+  uniqueAnnotationSymbols,
+} from '@/parsers/annotationSymbols'
+import { formatTimepointCode } from '@/parsers/timeParser'
+import {
+  commitCorpusChanges,
+  exportAnnotatedCorpus,
+  fetchCorpusByPath,
+  fetchCorpusFile,
+  fetchUploadHistory,
+  saveCorpusDraft,
+} from '@/services/corpusApi'
+import { commitUploadPair, uploadFiles } from '@/services/uploadApi'
 import type { UploadResult } from '@/services/uploadApi'
 import type { UploadHistoryItem } from '@/services/corpusApi'
-import type { ParsedCorpusTurn } from '@/types/corpus'
+import type { ParsedCorpusTurn, RawCorpusInput } from '@/types/corpus'
 
 type UploadedPayload = NonNullable<UploadResult['data']>
 
 const corpusStore = useCorpusStore()
 const audioRef = ref<InstanceType<typeof AudioWaveform> | null>(null)
+const jsonUploadInputRef = ref<HTMLInputElement | null>(null)
+const audioUploadInputRef = ref<HTMLInputElement | null>(null)
 const warningCount = computed(() => corpusStore.allWarnings.length)
 const dirtyCount = computed(() => corpusStore.dirtyIds.length)
 const corpusQuery = ref('')
 const interactionMode = ref<'play' | 'annotate'>('play')
 const uploadHistory = ref<UploadHistoryItem[]>([])
 const sourceError = ref('')
-const showUploader = ref(false)
+const exportMessage = ref('')
+const uploadMessage = ref('')
+const uploadBusy = ref<'json' | 'audio' | null>(null)
 const showHistory = ref(false)
 const showShortcuts = ref(false)
 const currentSource = ref('')
+const currentJsonPath = ref('')
 const currentAudioSource = ref('')
 const currentAudioUrl = ref('')
+const loadedSessionKey = ref(0)
 const pendingJsonUpload = ref<UploadedPayload | null>(null)
 const pendingAudioUpload = ref<UploadedPayload | null>(null)
+const lastDraftLocation = ref<{ turnId: string; timeLabel: string; savedAt: string } | null>(null)
+
+function draftLocationStorageKey(sourcePath = currentJsonPath.value) {
+  return `annotation-tool:last-draft-location:${sourcePath}`
+}
+
+function restoreLastDraftLocation(sourcePath: string) {
+  lastDraftLocation.value = null
+  if (!sourcePath) return
+
+  try {
+    const saved = localStorage.getItem(draftLocationStorageKey(sourcePath))
+    if (!saved) return
+    const parsed = JSON.parse(saved) as Partial<NonNullable<typeof lastDraftLocation.value>>
+    const turnExists = corpusStore.turns.some(turn => turn.id === parsed.turnId)
+    if (turnExists && parsed.turnId && parsed.timeLabel && parsed.savedAt) {
+      lastDraftLocation.value = {
+        turnId: parsed.turnId,
+        timeLabel: parsed.timeLabel,
+        savedAt: parsed.savedAt,
+      }
+    }
+  } catch {
+    localStorage.removeItem(draftLocationStorageKey(sourcePath))
+  }
+}
+
+function rememberLastDraftLocation(turnId: string, draftPath = '') {
+  const turn = corpusStore.turns.find(item => item.id === turnId)
+  if (!turn) return
+
+  const location = {
+    turnId,
+    timeLabel: turn.rawTime ?? formatTimepointCode(turn.line),
+    savedAt: new Date().toISOString(),
+  }
+  lastDraftLocation.value = location
+
+  for (const path of new Set([currentJsonPath.value, draftPath].filter(Boolean))) {
+    localStorage.setItem(draftLocationStorageKey(path), JSON.stringify(location))
+  }
+}
+
+async function jumpToLastDraftLocation() {
+  const location = lastDraftLocation.value
+  if (!location) return
+
+  corpusQuery.value = ''
+  corpusStore.activeTurnId = null
+  await nextTick()
+  corpusStore.activeTurnId = location.turnId
+}
+function displayFilename(filename = '') {
+  if (!filename) return ''
+
+  const codes = Array.from(filename, char => char.charCodeAt(0))
+  if (codes.some(code => code > 255)) return filename
+
+  try {
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(codes))
+    return decoded || filename
+  } catch {
+    return filename
+  }
+}
+
+const currentSourceDisplay = computed(() => displayFilename(currentSource.value))
+const currentAudioSourceDisplay = computed(() => displayFilename(currentAudioSource.value))
+const pendingUploadStatus = computed(() => {
+  const jsonFile = displayFilename(pendingJsonUpload.value?.jsonFile)
+  const audioFile = displayFilename(pendingAudioUpload.value?.audioFile)
+
+  if (!jsonFile && !audioFile) return ''
+  if (jsonFile && audioFile) return `已选择 JSON：${jsonFile}；已选择音频：${audioFile}`
+  if (jsonFile) return `已上传 JSON：${jsonFile}，请继续上传对应音频`
+  return `已上传音频：${audioFile}，请继续上传对应 JSON`
+})
+const enteredAnnotationSymbols = computed(() => {
+  return uniqueAnnotationSymbols(
+    corpusStore.turns.flatMap(turn => {
+      return turn.tags.map(tag => ({
+        symbol: tag.symbol,
+        tagType: tag.type,
+      }))
+    }),
+  )
+})
+const sidebarAnnotationSymbols = computed(() => {
+  return uniqueAnnotationSymbols([
+    ...corpusStore.recentAnnotationSymbols,
+    ...enteredAnnotationSymbols.value,
+    ...defaultAnnotationSymbols,
+  ])
+})
+const floatingPanelStyle = {
+  position: 'fixed',
+  top: '56px',
+  right: '18px',
+  zIndex: '2147483647',
+  width: 'min(640px, calc(100vw - 36px))',
+  maxHeight: 'min(420px, calc(100vh - 76px))',
+  overflow: 'auto',
+  border: '1px solid rgb(36 42 54 / 10%)',
+  borderRadius: '12px',
+  background: '#fff',
+  boxShadow: '0 18px 42px rgb(36 42 54 / 16%)',
+}
 
 function clearPendingUploads() {
   pendingJsonUpload.value = null
   pendingAudioUpload.value = null
+  uploadMessage.value = ''
+}
+
+function isJsonFile(file: File) {
+  return file.name.toLowerCase().endsWith('.json')
+}
+
+function isAudioFile(file: File) {
+  return file.type.startsWith('audio/') || /\.(wav|mp3|m4a|aac|ogg|flac|webm)$/i.test(file.name)
+}
+
+async function exportAnnotatedJson() {
+  if (!corpusStore.turns.length) return
+
+  exportMessage.value = ''
+  sourceError.value = ''
+  try {
+    const result = await exportAnnotatedCorpus(currentSource.value || 'corpus.json', corpusStore.turns)
+    if (!result.success || !result.filename) {
+      sourceError.value = result.error || 'JSON export failed'
+      return
+    }
+
+    exportMessage.value = `已按原文件名导出最新 JSON：${result.filename}`
+  } catch (err) {
+    sourceError.value = err instanceof Error ? err.message : 'JSON export failed'
+  }
+}
+
+async function saveDraftJson() {
+  if (!corpusStore.hasUnsavedChanges || !currentSource.value) return
+
+  exportMessage.value = ''
+  sourceError.value = ''
+  try {
+    const result = await saveCorpusDraft(currentSource.value, currentJsonPath.value, corpusStore.turns)
+    if (!result.success || !result.filename) {
+      sourceError.value = result.error || 'JSON draft save failed'
+      return
+    }
+
+    if (corpusStore.lastModifiedTurnId) {
+      rememberLastDraftLocation(corpusStore.lastModifiedTurnId, result.path)
+    }
+    exportMessage.value = `草稿已保存并覆盖：${result.filename}，原 JSON 未修改`
+  } catch (err) {
+    sourceError.value = err instanceof Error ? err.message : 'JSON draft save failed'
+  }
+}
+
+async function commitJsonChanges() {
+  if (!corpusStore.hasUnsavedChanges || !currentSource.value) return
+
+  exportMessage.value = ''
+  sourceError.value = ''
+  try {
+    const result = await commitCorpusChanges(currentSource.value, currentJsonPath.value, corpusStore.turns)
+    if (!result.success || !result.filename) {
+      sourceError.value = result.error || 'JSON commit failed'
+      return
+    }
+
+    currentSource.value = result.filename
+    currentJsonPath.value = result.path || currentJsonPath.value
+    corpusStore.markChangesExported()
+    exportMessage.value = `已用草稿提交并替换原 JSON：${result.filename}`
+    await refreshUploadHistory()
+  } catch (err) {
+    sourceError.value = err instanceof Error ? err.message : 'JSON commit failed'
+  }
 }
 
 onMounted(() => {
@@ -63,8 +257,41 @@ function handleJumpToTurn(turn: ParsedCorpusTurn) {
   audioRef.value?.jumpToTurn(turn)
 }
 
+function insertAnnotationSymbol(symbol: string) {
+  if (interactionMode.value !== 'annotate') {
+    interactionMode.value = 'annotate'
+  }
+
+  if (!corpusStore.editingTurnId && corpusStore.activeTurnId) {
+    corpusStore.setEditingTurn(corpusStore.activeTurnId)
+    requestAnimationFrame(() => {
+      corpusStore.requestAnnotationSymbolInsert(symbol)
+    })
+    return
+  }
+
+  corpusStore.requestAnnotationSymbolInsert(symbol)
+}
+
 async function refreshUploadHistory() {
   uploadHistory.value = await fetchUploadHistory()
+}
+
+function applyLoadedCorpus(
+  data: RawCorpusInput,
+  sourceName: string,
+  sourcePath = '',
+  audioPath = '',
+  audioFilename = '',
+) {
+  corpusStore.loadCorpus(data)
+  currentSource.value = sourceName
+  currentJsonPath.value = sourcePath || `/data/${encodeURIComponent(sourceName)}`
+  currentAudioUrl.value = audioPath
+  currentAudioSource.value = audioFilename
+  corpusStore.activeTurnId = corpusStore.turns[0]?.id ?? null
+  restoreLastDraftLocation(currentJsonPath.value)
+  loadedSessionKey.value += 1
 }
 
 async function loadJsonSource(filename: string, audioPath = '', audioFilename = '') {
@@ -72,12 +299,8 @@ async function loadJsonSource(filename: string, audioPath = '', audioFilename = 
 
   try {
     const data = await fetchCorpusFile(filename)
-    corpusStore.loadCorpus(data)
-    currentSource.value = filename
-    currentAudioUrl.value = audioPath
-    currentAudioSource.value = audioFilename
+    applyLoadedCorpus(data, filename, `/data/${encodeURIComponent(filename)}`, audioPath, audioFilename)
     clearPendingUploads()
-    showUploader.value = false
     showHistory.value = false
   } catch (err) {
     sourceError.value = err instanceof Error ? err.message : '加载 JSON 失败'
@@ -95,12 +318,8 @@ async function loadHistorySource(item: UploadHistoryItem) {
 
   try {
     const data = await fetchCorpusByPath(item.path)
-    corpusStore.loadCorpus(data)
-    currentSource.value = item.filename
-    currentAudioUrl.value = item.audioPath
-    currentAudioSource.value = item.audioFilename
+    applyLoadedCorpus(data, item.filename, item.path, item.audioPath, item.audioFilename)
     clearPendingUploads()
-    showUploader.value = false
     showHistory.value = false
   } catch (err) {
     sourceError.value = err instanceof Error ? err.message : '加载 JSON 失败'
@@ -122,13 +341,25 @@ async function tryLoadUploadedPair() {
       sourceError.value = pairResult.error || '保存 JSON 与音频对应关系失败'
       return
     }
+
+    if (pairResult.data?.jsonPath) {
+      jsonPayload.jsonPath = pairResult.data.jsonPath
+    }
+    if (pairResult.data?.audioPath) {
+      audioPayload.audioPath = pairResult.data.audioPath
+    }
+    if (pairResult.data?.audioFile) {
+      audioPayload.audioFile = pairResult.data.audioFile
+    }
   } catch (err) {
     sourceError.value = err instanceof Error ? err.message : '保存 JSON 与音频对应关系失败'
     return
   }
 
+  uploadMessage.value = 'JSON 和音频已上传，正在加载...'
   await loadJsonSource(jsonPayload.jsonFile, audioPayload.audioPath, audioPayload.audioFile)
   await refreshUploadHistory()
+  uploadMessage.value = 'JSON 和音频已上传并加载完成'
 }
 
 async function handleJsonUploaded(payload: UploadedPayload) {
@@ -140,7 +371,7 @@ async function handleJsonUploaded(payload: UploadedPayload) {
   sourceError.value = ''
   pendingJsonUpload.value = payload
   if (!pendingAudioUpload.value) {
-    sourceError.value = 'JSON 已上传，请继续上传对应音频'
+    uploadMessage.value = `JSON 已上传：${displayFilename(payload.jsonFile)}，请继续上传对应音频`
   }
   await tryLoadUploadedPair()
 }
@@ -154,21 +385,93 @@ async function handleAudioUploaded(payload: UploadedPayload) {
   sourceError.value = ''
   pendingAudioUpload.value = payload
   if (!pendingJsonUpload.value) {
-    sourceError.value = '音频已上传，请继续上传对应 JSON'
+    uploadMessage.value = `音频已上传：${displayFilename(payload.audioFile)}，请继续上传对应 JSON`
   }
   await tryLoadUploadedPair()
 }
 
-function openUploadPicker() {
-  clearPendingUploads()
+function openJsonUploadPicker() {
   sourceError.value = ''
-  showUploader.value = true
+  exportMessage.value = ''
   showHistory.value = false
+  showShortcuts.value = false
+  jsonUploadInputRef.value?.click()
+}
+
+function openAudioUploadPicker() {
+  sourceError.value = ''
+  exportMessage.value = ''
+  showHistory.value = false
+  showShortcuts.value = false
+  audioUploadInputRef.value?.click()
+}
+
+async function handleJsonFileSelect(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+
+  if (!files.length) return
+
+  const jsonFiles = files.filter(isJsonFile)
+
+  if (jsonFiles.length !== 1 || files.length !== 1) {
+    sourceError.value = '请选择 1 个 JSON 文件'
+    return
+  }
+
+  uploadBusy.value = 'json'
+  sourceError.value = ''
+
+  try {
+    const jsonResult = await uploadFiles([jsonFiles[0]], undefined, 'json')
+    if (!jsonResult.success || !jsonResult.data?.jsonFile) {
+      sourceError.value = jsonResult.error || 'JSON 上传失败'
+      return
+    }
+
+    await handleJsonUploaded(jsonResult.data)
+  } catch (err) {
+    sourceError.value = err instanceof Error ? err.message : 'JSON 上传失败，请检查开发服务是否正在运行'
+  } finally {
+    uploadBusy.value = null
+  }
+}
+
+async function handleAudioFileSelect(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+
+  if (!files.length) return
+
+  const audioFiles = files.filter(isAudioFile)
+
+  if (audioFiles.length !== 1 || files.length !== 1) {
+    sourceError.value = '请选择 1 个音频文件'
+    return
+  }
+
+  uploadBusy.value = 'audio'
+  sourceError.value = ''
+
+  try {
+    const audioResult = await uploadFiles([audioFiles[0]], undefined, 'audio')
+    if (!audioResult.success || !audioResult.data?.audioFile || !audioResult.data.audioPath) {
+      sourceError.value = audioResult.error || '音频上传失败'
+      return
+    }
+
+    await handleAudioUploaded(audioResult.data)
+  } catch (err) {
+    sourceError.value = err instanceof Error ? err.message : '音频上传失败，请检查开发服务是否正在运行'
+  } finally {
+    uploadBusy.value = null
+  }
 }
 
 async function toggleHistory() {
   showHistory.value = !showHistory.value
-  showUploader.value = false
   if (showHistory.value) {
     await refreshUploadHistory()
   }
@@ -182,7 +485,7 @@ async function toggleHistory() {
         <span class="product-mark">AnnotationTool</span>
         <div>
           <strong>语料标注工作台</strong>
-          <span v-if="currentSource" class="source-label">数据源：{{ currentSource }}</span>
+          <span v-if="currentSource" class="source-label">数据源：{{ currentSourceDisplay }}</span>
           <span v-else>音频联动标注与校对</span>
         </div>
       </div>
@@ -205,121 +508,170 @@ async function toggleHistory() {
 
         <button
           class="shortcut-btn"
+          type="button"
           title="快捷键"
-          @click="showShortcuts = !showShortcuts"
+          @click.stop="showShortcuts = !showShortcuts"
         >
           ?
         </button>
 
         <button
           class="history-toggle-btn"
+          type="button"
           :class="{ active: showHistory }"
           title="历史上传文件"
-          @click="toggleHistory"
+          @click.stop="toggleHistory"
         >
           历史
         </button>
 
         <button
-          class="upload-toggle-btn"
-          :class="{ active: showUploader }"
-          title="上传本地语料文件"
-          @click="openUploadPicker"
+          class="upload-json-btn"
+          type="button"
+          :disabled="uploadBusy !== null"
+          title="上传 JSON 标注文件"
+          @click.stop="openJsonUploadPicker"
         >
-          上传
+          上传 JSON
+        </button>
+        <button
+          class="upload-audio-btn"
+          type="button"
+          :disabled="uploadBusy !== null"
+          title="上传对应音频文件"
+          @click.stop="openAudioUploadPicker"
+        >
+          上传音频
+        </button>
+        <button
+          class="draft-json-btn"
+          type="button"
+          :disabled="!corpusStore.hasUnsavedChanges"
+          title="保存为草稿，不修改当前原 JSON"
+          @click="saveDraftJson"
+        >
+          保存为草稿
+        </button>
+        <button
+          class="commit-json-btn"
+          type="button"
+          :disabled="!corpusStore.hasUnsavedChanges"
+          title="提交修改并替换当前原 JSON"
+          @click="commitJsonChanges"
+        >
+          提交修改
+        </button>
+        <button
+          class="export-json-btn"
+          type="button"
+          :disabled="!corpusStore.turns.length"
+          title="导出当前内存中的最新 JSON 文件"
+          @click="exportAnnotatedJson"
+        >
+          导出最新 JSON
         </button>
       </div>
     </header>
 
-    <transition name="slide-down">
-      <section v-if="showUploader" class="upload-panel">
-        <div class="panel-inner">
-          <div class="panel-header">
-            <span class="panel-title">上传本地语料文件</span>
-            <span class="panel-desc">JSON 与音频分别上传，两项完成后自动载入</span>
-            <button class="panel-close-btn" @click="showUploader = false">x</button>
-          </div>
-          <FileUploader
-            :show-select-button="false"
-            @json-uploaded="handleJsonUploaded"
-            @audio-uploaded="handleAudioUploaded"
-          />
-          <p v-if="sourceError" class="source-error">{{ sourceError }}</p>
-        </div>
-      </section>
-    </transition>
+    <p v-if="exportMessage" class="export-message">{{ exportMessage }}</p>
+    <input
+      ref="jsonUploadInputRef"
+      class="hidden-upload-input"
+      type="file"
+      accept=".json,application/json"
+      @change="handleJsonFileSelect"
+    >
+    <input
+      ref="audioUploadInputRef"
+      class="hidden-upload-input"
+      type="file"
+      accept=".wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,audio/*"
+      @change="handleAudioFileSelect"
+    >
+    <p v-if="uploadBusy" class="upload-status-message">
+      {{ uploadBusy === 'json' ? '正在上传 JSON 文件...' : '正在上传音频文件...' }}
+    </p>
+    <p v-if="uploadMessage || pendingUploadStatus" class="upload-ready-message">
+      {{ uploadMessage || pendingUploadStatus }}
+    </p>
+    <p v-if="sourceError" class="source-error app-source-error">{{ sourceError }}</p>
 
-    <transition name="slide-down">
-      <section v-if="showHistory" class="history-panel">
-        <div class="panel-inner">
-          <div class="panel-header">
-            <span class="panel-title">历史上传文件</span>
-            <span class="panel-desc">点击历史记录同时加载 JSON 与音频</span>
-            <button class="panel-close-btn" @click="showHistory = false">x</button>
+    <Teleport to="body">
+      <transition name="slide-down">
+        <section v-if="showHistory" class="history-panel" :style="floatingPanelStyle">
+          <div class="panel-inner">
+            <div class="panel-header">
+              <span class="panel-title">历史上传文件</span>
+              <span class="panel-desc">点击历史记录同时加载 JSON 与音频</span>
+              <button class="panel-close-btn" type="button" @click="showHistory = false">x</button>
+            </div>
+            <p v-if="sourceError" class="source-error">{{ sourceError }}</p>
+            <div v-if="uploadHistory.length" class="upload-history">
+              <button
+                v-for="item in uploadHistory"
+                :key="item.path"
+                type="button"
+                class="history-item"
+                :class="{ incomplete: !item.audioPath, draft: item.variant === 'draft' }"
+                :disabled="!item.audioPath"
+                :title="item.audioFilename ? `${item.variant === 'draft' ? '草稿' : '原稿'}；音频：${displayFilename(item.audioFilename)}` : '缺少对应音频'"
+                @click="loadHistorySource(item)"
+              >
+                <span>
+                  <b>{{ item.variant === 'draft' ? '草稿' : '原稿' }}</b>
+                  {{ displayFilename(item.filename) }}
+                  <small v-if="item.audioFilename">{{ displayFilename(item.audioFilename) }}</small>
+                  <small v-else>缺少对应音频</small>
+                </span>
+                <time>{{ new Date(item.uploadedAt).toLocaleString() }}</time>
+              </button>
+            </div>
+            <p v-else class="history-empty">暂无历史上传记录</p>
           </div>
-          <p v-if="sourceError" class="source-error">{{ sourceError }}</p>
-          <div v-if="uploadHistory.length" class="upload-history">
-            <button
-              v-for="item in uploadHistory"
-              :key="item.filename"
-              type="button"
-              class="history-item"
-              :class="{ incomplete: !item.audioPath }"
-              :disabled="!item.audioPath"
-              :title="item.audioFilename ? `音频：${item.audioFilename}` : '缺少对应音频'"
-              @click="loadHistorySource(item)"
-            >
-              <span>
-                {{ item.filename }}
-                <small v-if="item.audioFilename">{{ item.audioFilename }}</small>
-                <small v-else>缺少对应音频</small>
-              </span>
-              <time>{{ new Date(item.uploadedAt).toLocaleString() }}</time>
-            </button>
-          </div>
-          <p v-else class="history-empty">暂无历史上传记录</p>
-        </div>
-      </section>
-    </transition>
+        </section>
+      </transition>
 
-    <transition name="slide-down">
-      <section v-if="showShortcuts" class="shortcut-panel">
-        <div class="panel-inner">
-          <div class="panel-header">
-            <span class="panel-title">键盘快捷键</span>
-            <button class="panel-close-btn" @click="showShortcuts = false">x</button>
+      <transition name="slide-down">
+        <section v-if="showShortcuts" class="shortcut-panel" :style="floatingPanelStyle">
+          <div class="panel-inner">
+            <div class="panel-header">
+              <span class="panel-title">键盘快捷键</span>
+              <button class="panel-close-btn" type="button" @click="showShortcuts = false">x</button>
+            </div>
+            <div class="shortcut-grid">
+              <div class="shortcut-item">
+                <kbd>Space</kbd>
+                <span>播放 / 暂停音频</span>
+              </div>
+              <div class="shortcut-item">
+                <kbd>Esc</kbd>
+                <span>取消标注编辑</span>
+              </div>
+              <div class="shortcut-item">
+                <kbd>Ctrl + Enter</kbd>
+                <span>保存标注</span>
+              </div>
+              <div class="shortcut-item">
+                <kbd>双击</kbd>
+                <span>进入标注编辑模式</span>
+              </div>
+            </div>
           </div>
-          <div class="shortcut-grid">
-            <div class="shortcut-item">
-              <kbd>Space</kbd>
-              <span>播放 / 暂停音频</span>
-            </div>
-            <div class="shortcut-item">
-              <kbd>Esc</kbd>
-              <span>取消标注编辑</span>
-            </div>
-            <div class="shortcut-item">
-              <kbd>Ctrl + Enter</kbd>
-              <span>保存标注</span>
-            </div>
-            <div class="shortcut-item">
-              <kbd>双击</kbd>
-              <span>进入标注编辑模式</span>
-            </div>
-          </div>
-        </div>
-      </section>
-    </transition>
+        </section>
+      </transition>
+    </Teleport>
 
     <AudioWaveform
+      :key="`audio-${loadedSessionKey}`"
       ref="audioRef"
       class="media-deck"
       :audio-url="currentAudioUrl"
-      :audio-name="currentAudioSource"
+      :audio-name="currentAudioSourceDisplay"
     />
 
     <main class="main-layout">
       <CorpusPanel
+        :key="`corpus-${loadedSessionKey}`"
         :on-jump-to-turn="handleJumpToTurn"
         :query="corpusQuery"
         :interaction-mode="interactionMode"
@@ -344,6 +696,21 @@ async function toggleHistory() {
           </label>
         </div>
 
+        <div class="side-control-section draft-location-section">
+          <span class="section-label">上次草稿位置</span>
+          <button
+            v-if="lastDraftLocation"
+            type="button"
+            class="draft-location-btn"
+            :title="`草稿保存于 ${new Date(lastDraftLocation.savedAt).toLocaleString()}，点击定位到对应文本块`"
+            @click="jumpToLastDraftLocation"
+          >
+            <span>{{ lastDraftLocation.timeLabel }}</span>
+            <small>点击定位</small>
+          </button>
+          <p v-else class="draft-location-empty">保存草稿后记录最后修改的文本块</p>
+        </div>
+
         <div class="side-control-section">
           <span class="section-label">工作模式</span>
           <div class="side-mode-switch">
@@ -363,6 +730,23 @@ async function toggleHistory() {
             </button>
           </div>
         </div>
+
+        <div v-if="interactionMode === 'annotate'" class="side-control-section annotation-symbol-section">
+          <span class="section-label">标注符号</span>
+          <div class="annotation-symbol-grid">
+            <button
+              v-for="symbol in sidebarAnnotationSymbols"
+              :key="symbol.symbol"
+              type="button"
+              class="annotation-symbol-btn"
+              :class="`tag-${symbol.tagType}`"
+              :title="`插入 ${symbol.symbol}`"
+              @click="insertAnnotationSymbol(symbol.symbol)"
+            >
+              {{ symbol.symbol }}
+            </button>
+          </div>
+        </div>
       </aside>
     </main>
   </div>
@@ -379,6 +763,7 @@ async function toggleHistory() {
 }
 
 .app-bar {
+  position: relative;
   z-index: 10;
   display: grid;
   min-height: 46px;
@@ -474,7 +859,11 @@ async function toggleHistory() {
 
 .shortcut-btn,
 .history-toggle-btn,
-.upload-toggle-btn {
+.upload-json-btn,
+.upload-audio-btn,
+.draft-json-btn,
+.commit-json-btn,
+.export-json-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -499,29 +888,90 @@ async function toggleHistory() {
 
 .shortcut-btn:hover,
 .history-toggle-btn:hover,
-.upload-toggle-btn:hover {
+.upload-json-btn:hover:not(:disabled),
+.upload-audio-btn:hover:not(:disabled),
+.draft-json-btn:hover:not(:disabled),
+.commit-json-btn:hover:not(:disabled),
+.export-json-btn:hover:not(:disabled) {
   background: #e3d9c9;
   color: #1d2430;
 }
 
-.history-toggle-btn.active,
-.upload-toggle-btn.active {
+.history-toggle-btn.active {
   background: #2f7fd3;
   color: #fff;
 }
 
-.upload-panel,
+.upload-json-btn,
+.upload-audio-btn,
+.commit-json-btn {
+  background: #2f7fd3;
+  color: #fff;
+}
+
+.upload-json-btn:disabled,
+.upload-audio-btn:disabled,
+.draft-json-btn:disabled,
+.commit-json-btn:disabled,
+.export-json-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.export-message {
+  margin: 0;
+  border-bottom: 1px solid rgb(36 42 54 / 8%);
+  background: #edf8f1;
+  color: #167044;
+  padding: 6px 18px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.hidden-upload-input {
+  display: none;
+}
+
+.upload-status-message,
+.upload-ready-message,
+.app-source-error {
+  margin: 0;
+  border-bottom: 1px solid rgb(36 42 54 / 8%);
+  padding: 8px 18px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.upload-status-message {
+  background: #edf4ff;
+  color: #2f5f9f;
+}
+
+.upload-ready-message {
+  background: #edf8f1;
+  color: #167044;
+}
+
+.app-source-error {
+  border-radius: 0;
+}
+
 .history-panel,
 .shortcut-panel {
-  flex-shrink: 0;
-  overflow: hidden;
-  border-bottom: 1px solid rgb(36 42 54 / 8%);
+  position: fixed;
+  top: 56px;
+  right: 18px;
+  z-index: 1000;
+  width: min(640px, calc(100vw - 36px));
+  max-height: min(420px, calc(100vh - 76px));
+  overflow: auto;
+  border: 1px solid rgb(36 42 54 / 10%);
+  border-radius: 12px;
   background: #fff;
+  box-shadow: 0 18px 42px rgb(36 42 54 / 16%);
 }
 
 .panel-inner {
-  max-width: 640px;
-  margin: 0 auto;
   padding: 16px 20px;
 }
 
@@ -603,6 +1053,11 @@ async function toggleHistory() {
   border-style: dashed;
 }
 
+.history-item.draft {
+  border-color: rgb(47 127 211 / 32%);
+  background: #f2f7fd;
+}
+
 .history-item span {
   display: grid;
   gap: 2px;
@@ -612,6 +1067,21 @@ async function toggleHistory() {
   font-weight: 650;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.history-item b {
+  width: fit-content;
+  border-radius: 999px;
+  background: #2f7fd3;
+  color: #fff;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 760;
+  line-height: 1.3;
+}
+
+.history-item:not(.draft) b {
+  background: #8d96a6;
 }
 
 .history-item small {
@@ -787,6 +1257,47 @@ async function toggleHistory() {
   box-shadow: 0 0 0 3px rgb(47 127 211 / 14%);
 }
 
+.draft-location-btn {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid #d9e4f0;
+  border-radius: 10px;
+  background: #f4f8fc;
+  color: #245f9d;
+  cursor: pointer;
+  padding: 9px 11px;
+  text-align: left;
+}
+
+.draft-location-btn:hover {
+  border-color: #9fc5f1;
+  background: #edf5fd;
+}
+
+.draft-location-btn:active {
+  transform: translateY(1px);
+}
+
+.draft-location-btn span {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 760;
+}
+
+.draft-location-btn small,
+.draft-location-empty {
+  color: #7c8998;
+  font-size: 11px;
+}
+
+.draft-location-empty {
+  margin: 0;
+  line-height: 1.5;
+}
+
 .side-mode-switch {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -813,6 +1324,58 @@ async function toggleHistory() {
   color: #fff;
   box-shadow: 0 2px 6px rgb(47 127 211 / 16%);
 }
+
+.annotation-symbol-section {
+  align-content: start;
+}
+
+.annotation-symbol-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-content: start;
+  max-height: 310px;
+  overflow-y: auto;
+  border: 1px solid #e3d9c9;
+  border-radius: 10px;
+  background: #faf5ec;
+  padding: 8px;
+}
+
+.annotation-symbol-btn {
+  border: 0;
+  border-radius: 6px;
+  background: #8d96a6;
+  color: #fff;
+  cursor: pointer;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 760;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.annotation-symbol-btn:hover {
+  filter: brightness(0.94);
+  transform: translateY(-1px);
+}
+
+.annotation-symbol-btn.tag-overlap { background: #4dabf7; }
+.annotation-symbol-btn.tag-latching { background: #20c997; }
+.annotation-symbol-btn.tag-elongation { background: #f59f00; }
+.annotation-symbol-btn.tag-microPause,
+.annotation-symbol-btn.tag-shortPause,
+.annotation-symbol-btn.tag-mediumPause,
+.annotation-symbol-btn.tag-longPause,
+.annotation-symbol-btn.tag-timedPause { background: #868e96; }
+.annotation-symbol-btn.tag-prosody { background: #7950f2; }
+.annotation-symbol-btn.tag-laughter { background: #e64980; }
+.annotation-symbol-btn.tag-nonverbal { background: #51cf66; }
+.annotation-symbol-btn.tag-breathing,
+.annotation-symbol-btn.tag-cutoff { background: #15aabf; }
+.annotation-symbol-btn.tag-glottalStop { background: #e64980; }
+.annotation-symbol-btn.tag-uncertain { background: #f08c00; }
+.annotation-symbol-btn.tag-unknown { background: #495057; }
 
 @media (max-width: 900px) {
   .app {

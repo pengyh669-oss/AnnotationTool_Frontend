@@ -67,11 +67,32 @@ function flattenCorpusInput(rawInput: RawCorpusInput): NormalizedRawLine[] {
   })
 }
 
+/**
+ * A line break represents another utterance by the same speaker.  Give every
+ * part its own internal line number so it can be edited and annotated as an
+ * independent turn, while keeping the original time/speaker metadata.
+ */
+function expandMultilineTurns(rawLines: NormalizedRawLine[]): NormalizedRawLine[] {
+  return rawLines.flatMap(rawLine => {
+    const parts = rawLine.text.split(/\r?\n/)
+    if (parts.length === 1) return [rawLine]
+
+    return parts.map((text, index) => ({
+      ...rawLine,
+      line: rawLine.line + index / 1000,
+      contentIndex: rawLine.contentIndex === null
+        ? index
+        : rawLine.contentIndex + index / 1000,
+      text,
+    }))
+  })
+}
+
 export function normalizeCorpus(
   rawInput: RawCorpusInput,
   corpusId = 'mock-corpus',
 ): ParsedCorpusTurn[] {
-  const rawLines = flattenCorpusInput(rawInput)
+  const rawLines = expandMultilineTurns(flattenCorpusInput(rawInput))
   let lastSpeaker: string | null = null
   let lastValidStartTime: number | null = null
   let groupNumber = 0

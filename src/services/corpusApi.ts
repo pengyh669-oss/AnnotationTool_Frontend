@@ -7,6 +7,9 @@ export interface UploadHistoryItem {
   audioFilename?: string
   audioPath?: string
   uploadedAt: string
+  variant?: 'source' | 'draft'
+  sourceFilename?: string
+  sourcePath?: string
 }
 
 /**
@@ -39,6 +42,23 @@ export async function fetchUploadHistory(): Promise<UploadHistoryItem[]> {
   }
 }
 
+export interface AudioPeaksResult {
+  success: boolean
+  duration?: number
+  peaks?: number[][]
+  error?: string
+}
+
+export async function fetchAudioPeaks(audioPath: string): Promise<AudioPeaksResult> {
+  const response = await axios.get<AudioPeaksResult>('/api/audio/peaks', {
+    params: {
+      path: audioPath,
+      t: Date.now(),
+    },
+  })
+  return response.data
+}
+
 export async function saveTurn(turn: ParsedCorpusTurn) {
   return axios.post('/api/corpus/update', {
     id: turn.id,
@@ -61,6 +81,64 @@ export async function saveBatch(turns: ParsedCorpusTurn[]) {
       status: turn.status,
     })),
   })
+}
+
+export interface CorpusExportResult {
+  success: boolean
+  filename?: string
+  path?: string
+  error?: string
+}
+
+export async function exportAnnotatedCorpus(
+  sourceFilename: string,
+  turns: ParsedCorpusTurn[],
+): Promise<CorpusExportResult> {
+  const response = await axios.post<CorpusExportResult>('/api/corpus/export', {
+    sourceFilename,
+    turns: turns.map(turn => ({
+      time: turn.rawTime,
+      speaker: turn.speaker,
+      text: turn.rawText,
+      status: turn.status,
+    })),
+  })
+  return response.data
+}
+
+function serializeTurns(turns: ParsedCorpusTurn[]) {
+  return turns.map(turn => ({
+    time: turn.rawTime,
+    speaker: turn.speaker,
+    text: turn.rawText,
+    status: turn.status,
+  }))
+}
+
+export async function saveCorpusDraft(
+  sourceFilename: string,
+  sourcePath: string,
+  turns: ParsedCorpusTurn[],
+): Promise<CorpusExportResult> {
+  const response = await axios.post<CorpusExportResult>('/api/corpus/draft', {
+    sourceFilename,
+    sourcePath,
+    turns: serializeTurns(turns),
+  })
+  return response.data
+}
+
+export async function commitCorpusChanges(
+  sourceFilename: string,
+  sourcePath: string,
+  turns: ParsedCorpusTurn[],
+): Promise<CorpusExportResult> {
+  const response = await axios.post<CorpusExportResult>('/api/corpus/commit', {
+    sourceFilename,
+    sourcePath,
+    turns: serializeTurns(turns),
+  })
+  return response.data
 }
 
 export async function saveTurnMock(turn: ParsedCorpusTurn) {

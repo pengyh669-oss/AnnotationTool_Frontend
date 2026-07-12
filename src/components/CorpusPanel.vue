@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useCorpusStore } from '@/stores/corpusStore'
 import CorpusLine from '@/components/CorpusLine.vue'
 import { formatTimepointCode } from '@/parsers/timeParser'
@@ -97,8 +97,8 @@ function handleJump(turn: ParsedCorpusTurn) {
   props.onJumpToTurn?.(turn)
 }
 
-function pauseAutoScroll() {
-  if (isAutoScrolling.value) return
+function pauseAutoScroll(duration = 2500, force = false) {
+  if (isAutoScrolling.value && !force) return
 
   isUserScrolling.value = true
 
@@ -108,7 +108,12 @@ function pauseAutoScroll() {
 
   resumeAutoScrollTimer = window.setTimeout(() => {
     isUserScrolling.value = false
-  }, 2500)
+  }, duration)
+}
+
+function holdAutoScrollForAnnotation() {
+  if (props.interactionMode !== 'annotate') return
+  pauseAutoScroll(3000, true)
 }
 
 watch(
@@ -118,6 +123,12 @@ watch(
     scrollActiveTurnIntoView(id)
   },
 )
+
+onUnmounted(() => {
+  if (resumeAutoScrollTimer) {
+    window.clearTimeout(resumeAutoScrollTimer)
+  }
+})
 </script>
 
 <template>
@@ -154,6 +165,7 @@ watch(
             :annotation-mode="props.interactionMode === 'annotate'"
             compact-time
             @jump="handleJump"
+            @hold-scroll="holdAutoScrollForAnnotation"
           />
         </div>
       </article>
@@ -166,19 +178,19 @@ watch(
   min-width: 0;
   flex: 1;
   overflow-y: auto;
-  padding: 0 0 8px;
+  padding: 0 0 4px;
   scrollbar-color: #d3c8b8 transparent;
 }
 
 .turn-list {
   display: grid;
-  gap: 10px;
+  gap: 6px;
 }
 
 .time-group {
   overflow: hidden;
   border: 1px solid rgb(36 42 54 / 10%);
-  border-radius: 12px;
+  border-radius: 9px;
   background: #fff;
   box-shadow: 0 1px 3px rgb(36 42 54 / 3%);
 }
@@ -194,39 +206,39 @@ watch(
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   border-bottom: 1px solid rgb(36 42 54 / 6%);
   background: #fdfbf7;
-  padding: 7px 12px;
+  padding: 5px 10px;
 }
 
 .time-group-header div {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .time-group-header strong {
   border-radius: 999px;
   background: #1d2430;
   color: #fff;
-  padding: 2px 8px;
-  font-size: 12px;
+  padding: 1px 7px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   font-weight: 760;
 }
 
 .time-group-header span {
   color: #6b7484;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 650;
   white-space: nowrap;
 }
 
 .time-group-lines {
   display: grid;
-  gap: 8px;
-  padding: 10px;
+  gap: 5px;
+  padding: 6px;
 }
 
 .empty-state {

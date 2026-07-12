@@ -1,6 +1,11 @@
 <!--  --><script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useCorpusStore } from '@/stores/corpusStore'
+import {
+  matchAnnotationAtStart,
+  getAnnotationType,
+  uniqueAnnotationSymbols,
+} from '@/parsers/annotationSymbols'
 import { formatTimepointCode } from '@/parsers/timeParser'
 import type { LinguisticTag, LinguisticTagType, ParsedCorpusTurn } from '@/types/corpus'
 
@@ -14,6 +19,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   jump: [turn: ParsedCorpusTurn]
+  'hold-scroll': []
 }>()
 
 const corpusStore = useCorpusStore()
@@ -22,6 +28,13 @@ const leadingAnnotations = ref<string[]>([])
 const trailingAnnotations = ref<string[]>([])
 const draftSpeaker = ref('')
 const copied = ref(false)
+const activeField = ref<{
+  rowIndex: number
+  tokenIndex: number | null
+  slot: 'leading' | 'trailing' | 'token'
+  cursor: number
+} | null>(null)
+const handledInsertRequestId = ref(0)
 
 let copyTimer: number | undefined
 
@@ -57,24 +70,19 @@ interface InlineTextToken {
   tagType?: LinguisticTagType
 }
 
-const fallbackAnnotationMatchers: {
-  match: RegExp
-  tagType: LinguisticTagType
-}[] = [
-  { match: /^<<[^>\n]+>/, tagType: 'prosody' },
-  { match: /^\(\((?:laughter|click)\)\)/, tagType: 'nonverbal' },
-  { match: /^\(---\)/, tagType: 'longPause' },
-  { match: /^\(--\)/, tagType: 'mediumPause' },
-  { match: /^\(-\)/, tagType: 'shortPause' },
-  { match: /^\(\.\)/, tagType: 'microPause' },
-  { match: /^\(\d+(?:\.\d+)?\)/, tagType: 'timedPause' },
-  { match: /^\([^)]+\)/, tagType: 'uncertain' },
-  { match: /^\?/, tagType: 'glottalStop' },
-  { match: /^::/, tagType: 'elongation' },
-  { match: /^:/, tagType: 'elongation' },
-  { match: /^\[/, tagType: 'overlap' },
-  { match: /^=/, tagType: 'latching' },
-]
+const recentAnnotationOptions = computed(() => {
+  return uniqueAnnotationSymbols(corpusStore.recentAnnotationSymbols).slice(0, 6)
+})
+
+const canDiscardBlankParallelTurn = computed(() => {
+  return (
+    props.turn.id.includes('-parallel-') &&
+    props.turn.rawText.trim() === '' &&
+    !props.turn.speaker &&
+    !props.turn.resolvedSpeaker &&
+    props.turn.tags.length === 0
+  )
+})
 
 function getTagStartingAtRawIndex(
   rawText: string,
@@ -86,20 +94,6 @@ function getTagStartingAtRawIndex(
       return tag.rawStartIndex === index && rawText.slice(index).startsWith(tag.symbol)
     })
     .sort((a, b) => b.symbol.length - a.symbol.length)[0]
-}
-
-function getFallbackAnnotation(rest: string) {
-  for (const matcher of fallbackAnnotationMatchers) {
-    const matched = rest.match(matcher.match)?.[0]
-    if (matched) {
-      return {
-        text: matched,
-        tagType: matcher.tagType,
-      }
-    }
-  }
-
-  return null
 }
 
 function makeInlineRows(rawText: string, tags: LinguisticTag[]) {
@@ -151,10 +145,10 @@ function makeInlineRows(rawText: string, tags: LinguisticTag[]) {
       continue
     }
 
-    const fallback = getFallbackAnnotation(rawText.slice(index))
+    const fallback = matchAnnotationAtStart(rawText.slice(index))
     if (fallback) {
-      pushAnnotation(fallback.text, fallback.tagType)
-      index += fallback.text.length
+      pushAnnotation(fallback.symbol, fallback.tagType)
+      index += fallback.symbol.length
       continue
     }
 
@@ -173,6 +167,11 @@ function cloneRows(rows: InlineTextToken[][]): InlineTextToken[][] {
 
 function resetDraftRows() {
   draftRows.value = cloneRows(inlineRows.value)
+  for (const row of draftRows.value) {
+    if (row.length === 0) {
+      row.push({ text: '', kind: 'text' })
+    }
+  }
   leadingAnnotations.value = draftRows.value.map(() => '')
   trailingAnnotations.value = draftRows.value.map(() => '')
 }
@@ -180,6 +179,27 @@ function resetDraftRows() {
 function resetDraftSpeaker() {
   draftSpeaker.value = props.turn.resolvedSpeaker ?? props.turn.speaker ?? ''
 }
+
+watch(
+  () => props.editing,
+  editing => {
+    if (editing) {
+      resetDraftRows()
+      resetDraftSpeaker()
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => corpusStore.pendingAnnotationSymbol,
+  request => {
+    if (!props.editing || !request || request.requestId === handledInsertRequestId.value) return
+
+    handledInsertRequestId.value = request.requestId
+    insertAnnotationSymbol(request.symbol)
+  },
+)
 
 function buildRawTextFromRows() {
   return draftRows.value
@@ -195,19 +215,165 @@ function buildRawTextFromRows() {
     .join('\n')
 }
 
-function getAnnotationType(text: string): LinguisticTagType {
-  return getFallbackAnnotation(text)?.tagType
-    ?? 'unknown'
-}
-
 function updateAnnotationType(token: InlineTextToken) {
   if (token.kind === 'annotation') {
     token.tagType = getAnnotationType(token.text)
+    corpusStore.recordAnnotationSymbol(token.text, token.tagType)
   }
+}
+
+function getAnnotationClass(text: string) {
+  const type = matchAnnotationAtStart(text.trim())?.tagType
+  return type ? `tag-${type}` : ''
+}
+
+function splitTextByAnnotationSymbols(text: string): InlineTextToken[] {
+  const tokens: InlineTextToken[] = []
+
+  function pushText(value: string) {
+    if (!value) return
+    const previous = tokens[tokens.length - 1]
+    if (previous?.kind === 'text') {
+      previous.text += value
+      return
+    }
+    tokens.push({ text: value, kind: 'text' })
+  }
+
+  let index = 0
+  while (index < text.length) {
+    const matched = matchAnnotationAtStart(text.slice(index))
+    if (matched) {
+      tokens.push({
+        text: matched.symbol,
+        kind: 'annotation',
+        tagType: matched.tagType,
+      })
+      corpusStore.recordAnnotationSymbol(matched.symbol, matched.tagType)
+      index += matched.symbol.length
+      continue
+    }
+
+    pushText(text[index])
+    index += 1
+  }
+
+  return tokens.length ? tokens : [{ text: '', kind: 'text' }]
 }
 
 function tokenWidth(text: string, min = 2) {
   return `${Math.max(min, Array.from(text || '').length + 1)}em`
+}
+
+function setActiveField(
+  event: Event,
+  rowIndex: number,
+  tokenIndex: number | null,
+  slot: 'leading' | 'trailing' | 'token',
+) {
+  const input = event.target as HTMLInputElement
+  activeField.value = {
+    rowIndex,
+    tokenIndex,
+    slot,
+    cursor: input.selectionStart ?? input.value.length,
+  }
+}
+
+function focusTextToken(rowIndex: number, tokenIndex: number) {
+  requestAnimationFrame(() => {
+    const input = document.querySelector<HTMLInputElement>(
+      `[data-turn-id="${props.turn.id}"] [data-row="${rowIndex}"] [data-token="${tokenIndex}"]`,
+    )
+    input?.focus()
+  })
+}
+
+function normalizeTextToken(rowIndex: number, tokenIndex: number) {
+  const row = draftRows.value[rowIndex]
+  const token = row?.[tokenIndex]
+  if (!row || !token || token.kind !== 'text') return false
+
+  const nextTokens = splitTextByAnnotationSymbols(token.text)
+  if (nextTokens.length === 1 && nextTokens[0].kind === 'text') return false
+
+  row.splice(tokenIndex, 1, ...nextTokens)
+  const nextTextIndex = row.findIndex((item, index) => index > tokenIndex && item.kind === 'text')
+  if (nextTextIndex !== -1) {
+    focusTextToken(rowIndex, nextTextIndex)
+  }
+  return true
+}
+
+function handleTextTokenInput(event: Event, rowIndex: number, tokenIndex: number) {
+  setActiveField(event, rowIndex, tokenIndex, 'token')
+}
+
+function handleSlotInput(event: Event, rowIndex: number, slot: 'leading' | 'trailing') {
+  setActiveField(event, rowIndex, null, slot)
+  const value = slot === 'leading'
+    ? leadingAnnotations.value[rowIndex]
+    : trailingAnnotations.value[rowIndex]
+  const matched = matchAnnotationAtStart((value ?? '').trim())
+  if (matched) {
+    corpusStore.recordAnnotationSymbol(matched.symbol, matched.tagType)
+  }
+}
+
+function insertIntoText(value: string, insertText: string, cursor: number) {
+  const safeCursor = Math.max(0, Math.min(value.length, cursor))
+  return `${value.slice(0, safeCursor)}${insertText}${value.slice(safeCursor)}`
+}
+
+function insertAnnotationSymbol(symbol: string) {
+  const matched = matchAnnotationAtStart(symbol)
+  const tagType = matched?.tagType ?? getAnnotationType(symbol)
+  corpusStore.recordAnnotationSymbol(symbol, tagType)
+
+  const target = activeField.value ?? {
+    rowIndex: 0,
+    tokenIndex: null,
+    slot: 'trailing' as const,
+    cursor: trailingAnnotations.value[0]?.length ?? 0,
+  }
+
+  if (target.slot === 'leading') {
+    leadingAnnotations.value[target.rowIndex] = insertIntoText(
+      leadingAnnotations.value[target.rowIndex] ?? '',
+      symbol,
+      target.cursor,
+    )
+    activeField.value = { ...target, cursor: target.cursor + symbol.length }
+    return
+  }
+
+  if (target.slot === 'trailing') {
+    trailingAnnotations.value[target.rowIndex] = insertIntoText(
+      trailingAnnotations.value[target.rowIndex] ?? '',
+      symbol,
+      target.cursor,
+    )
+    activeField.value = { ...target, cursor: target.cursor + symbol.length }
+    return
+  }
+
+  const row = draftRows.value[target.rowIndex]
+  const token = target.tokenIndex === null ? null : row?.[target.tokenIndex]
+  if (!row || !token) return
+
+  if (token.kind === 'text') {
+    const before = token.text.slice(0, target.cursor)
+    const after = token.text.slice(target.cursor)
+    const replacement: InlineTextToken[] = [
+      ...(before ? [{ text: before, kind: 'text' as const }] : []),
+      { text: symbol, kind: 'annotation' as const, tagType },
+      ...(after ? [{ text: after, kind: 'text' as const }] : []),
+    ]
+    row.splice(target.tokenIndex, 1, ...replacement)
+    return
+  }
+
+  row.splice(target.tokenIndex + 1, 0, { text: symbol, kind: 'annotation', tagType })
 }
 
 function handleDoubleClick() {
@@ -222,14 +388,30 @@ function startAnnotationEdit() {
   resetDraftSpeaker()
 }
 
+function addParallelTurn(position: 'before' | 'after') {
+  const id = corpusStore.insertParallelTurn(props.turn.id, position)
+  if (id) {
+    corpusStore.setEditingTurn(id)
+  }
+}
+
+function discardBlankParallelTurn() {
+  if (!canDiscardBlankParallelTurn.value) return
+  corpusStore.discardTurn(props.turn.id)
+}
+
 function saveEdit() {
   const nextSpeaker = draftSpeaker.value.trim() || null
-  corpusStore.updateRawText(props.turn.id, buildRawTextFromRows())
-  corpusStore.updateSpeaker(props.turn.id, nextSpeaker)
+  corpusStore.replaceTurnWithLines(props.turn.id, buildRawTextFromRows(), nextSpeaker)
   corpusStore.setEditingTurn(null)
 }
 
 function cancelEdit() {
+  if (canDiscardBlankParallelTurn.value) {
+    discardBlankParallelTurn()
+    return
+  }
+
   resetDraftRows()
   resetDraftSpeaker()
   corpusStore.setEditingTurn(null)
@@ -247,11 +429,45 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
+function handleTextTokenKeydown(event: KeyboardEvent, rowIndex: number, tokenIndex: number) {
+  if (event.key !== 'Enter' || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+
+  event.preventDefault()
+  const input = event.target as HTMLInputElement
+  const row = draftRows.value[rowIndex]
+  const token = row[tokenIndex]
+  if (!token || token.kind !== 'text') return
+
+  if (normalizeTextToken(rowIndex, tokenIndex)) return
+  if (token.text.length > 0) return
+
+  const cursor = input.selectionStart ?? token.text.length
+  const before = token.text.slice(0, cursor)
+  const after = token.text.slice(cursor)
+  const nextRow = [
+    { ...token, text: after },
+    ...row.slice(tokenIndex + 1).map(item => ({ ...item })),
+  ]
+
+  draftRows.value.splice(rowIndex, 1,
+    [...row.slice(0, tokenIndex), { ...token, text: before }],
+    nextRow,
+  )
+  leadingAnnotations.value.splice(rowIndex + 1, 0, '')
+  trailingAnnotations.value.splice(rowIndex + 1, 0, trailingAnnotations.value[rowIndex] ?? '')
+  trailingAnnotations.value[rowIndex] = ''
+
+  requestAnimationFrame(() => {
+    const nextInput = document.querySelector<HTMLInputElement>(
+      `[data-turn-id="${props.turn.id}"] [data-row="${rowIndex + 1}"] .text-input-token`,
+    )
+    nextInput?.focus()
+  })
+}
+
 function handleLineClick() {
   if (props.annotationMode) {
-    if (!props.editing) {
-      startAnnotationEdit()
-    }
+    emit('hold-scroll')
     return
   }
 
@@ -321,6 +537,14 @@ async function copyTurnText() {
       >
         编辑
       </button>
+      <button
+        v-if="annotationMode && canDiscardBlankParallelTurn"
+        class="quick-btn quick-discard"
+        title="撤销这个新增的空白文本块"
+        @click="discardBlankParallelTurn"
+      >
+        撤销新增
+      </button>
     </div>
     <header class="line-header">
       <div class="identity">
@@ -355,43 +579,79 @@ async function copyTurnText() {
         />
       </label>
       <div class="editable-lines" :aria-label="turn.rawText">
-        <div v-for="(row, rowIndex) in draftRows" :key="rowIndex" class="editable-line">
+        <div v-for="(row, rowIndex) in draftRows" :key="rowIndex" class="editable-line" :data-row="rowIndex">
           <input
             v-model="leadingAnnotations[rowIndex]"
             class="annotation-slot annotation-input"
+            :class="getAnnotationClass(leadingAnnotations[rowIndex])"
             placeholder="+"
             :style="{ width: tokenWidth(leadingAnnotations[rowIndex], 2) }"
             aria-label="&#34892;&#39318;&#26631;&#27880;"
             spellcheck="false"
+            @focus="setActiveField($event, rowIndex, null, 'leading')"
+            @click="setActiveField($event, rowIndex, null, 'leading')"
+            @keyup="setActiveField($event, rowIndex, null, 'leading')"
+            @input="handleSlotInput($event, rowIndex, 'leading')"
           />
           <template v-for="(token, tokenIndex) in row" :key="`${rowIndex}-${tokenIndex}`">
             <input
               v-if="token.kind === 'text'"
               v-model="token.text"
               class="text-input-token"
+              :data-token="tokenIndex"
               :style="{ width: tokenWidth(token.text, 4) }"
               aria-label="&#32534;&#36753;&#25991;&#26412;"
               spellcheck="false"
+              @focus="setActiveField($event, rowIndex, tokenIndex, 'token')"
+              @click="setActiveField($event, rowIndex, tokenIndex, 'token')"
+              @keyup="setActiveField($event, rowIndex, tokenIndex, 'token')"
+              @input="handleTextTokenInput($event, rowIndex, tokenIndex)"
+              @keydown="handleTextTokenKeydown($event, rowIndex, tokenIndex)"
             />
             <input
               v-else
               v-model="token.text"
               class="annotation-input"
               :class="token.tagType ? `tag-${token.tagType}` : ''"
+              :data-token="tokenIndex"
               :style="{ width: tokenWidth(token.text, 2) }"
               :aria-label="`&#32534;&#36753;&#26631;&#27880; ${token.text}`"
               spellcheck="false"
+              @focus="setActiveField($event, rowIndex, tokenIndex, 'token')"
+              @click="setActiveField($event, rowIndex, tokenIndex, 'token')"
+              @keyup="setActiveField($event, rowIndex, tokenIndex, 'token')"
               @input="updateAnnotationType(token)"
             />
           </template>
           <input
             v-model="trailingAnnotations[rowIndex]"
             class="annotation-slot annotation-input"
+            :class="getAnnotationClass(trailingAnnotations[rowIndex])"
             placeholder="+"
             :style="{ width: tokenWidth(trailingAnnotations[rowIndex], 2) }"
             aria-label="&#34892;&#23614;&#26631;&#27880;"
             spellcheck="false"
+            @focus="setActiveField($event, rowIndex, null, 'trailing')"
+            @click="setActiveField($event, rowIndex, null, 'trailing')"
+            @keyup="setActiveField($event, rowIndex, null, 'trailing')"
+            @input="handleSlotInput($event, rowIndex, 'trailing')"
           />
+          <div
+            v-if="activeField?.rowIndex === rowIndex && recentAnnotationOptions.length"
+            class="recent-symbol-bubble"
+            @mousedown.prevent
+          >
+            <button
+              v-for="symbol in recentAnnotationOptions"
+              :key="symbol.symbol"
+              type="button"
+              class="symbol-chip"
+              :class="`tag-${symbol.tagType}`"
+              @mousedown.prevent="insertAnnotationSymbol(symbol.symbol)"
+            >
+              {{ symbol.symbol }}
+            </button>
+          </div>
         </div>
       </div>
       <div class="editor-actions">
@@ -415,6 +675,12 @@ async function copyTurnText() {
       </div>
     </div>
 
+    <div v-if="annotationMode && !editing" class="parallel-add-actions" @click.stop>
+      <span>并行发言</span>
+      <button type="button" @click="addParallelTurn('before')">在上方添加</button>
+      <button type="button" @click="addParallelTurn('after')">在下方添加</button>
+    </div>
+
     <footer v-if="turn.warnings.length" class="warnings">
       <span>&#35686;&#21578; {{ turn.warnings.length }}</span>
     </footer>
@@ -427,9 +693,9 @@ async function copyTurnText() {
   overflow: hidden;
   border: 1px solid rgb(36 42 54 / 6%);
   border-left: 3px solid #9aa7ba;
-  border-radius: 0 10px 10px 0;
+  border-radius: 0 8px 8px 0;
   background: #fdfcf9;
-  padding: 12px 16px;
+  padding: 8px 12px;
   cursor: pointer;
   transition:
     border-color 0.18s ease,
@@ -486,16 +752,16 @@ async function copyTurnText() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 6px;
+  margin-bottom: 4px;
 }
 
 .identity {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
+  gap: 5px;
+  font-size: 10px;
   flex-wrap: wrap;
 }
 
@@ -503,8 +769,8 @@ async function copyTurnText() {
   display: inline-flex;
   align-items: center;
   border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 12px;
+  padding: 2px 8px;
+  font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -517,26 +783,26 @@ async function copyTurnText() {
   border-radius: 999px;
   background: #1d2430;
   color: #fff;
-  padding: 2px 7px;
+  padding: 1px 6px;
   font-variant-numeric: tabular-nums;
   font-weight: 700;
-  font-size: 11px;
+  font-size: 10px;
 }
 
 .turn-id {
   border-radius: 999px;
   background: #e8f0ff;
   color: #4263eb;
-  padding: 2px 7px;
+  padding: 1px 6px;
   font-weight: 700;
 }
 
 .timing {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   color: #8b95a5;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
@@ -549,17 +815,54 @@ async function copyTurnText() {
 
 .inline-text {
   display: grid;
-  gap: 3px;
+  gap: 1px;
   color: #1d2430;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 450;
-  line-height: 2;
+  line-height: 1.55;
   letter-spacing: 0.01em;
 }
 
 .inline-row {
   display: block;
   overflow-wrap: anywhere;
+}
+
+.parallel-add-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+  border-top: 1px solid rgb(36 42 54 / 7%);
+  padding-top: 5px;
+}
+
+.parallel-add-actions span {
+  margin-right: 2px;
+  color: #6f7888;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.parallel-add-actions button {
+  border: 1px solid rgb(121 80 242 / 22%);
+  border-radius: 6px;
+  background: #f7f4ff;
+  color: #6540c8;
+  cursor: pointer;
+  padding: 3px 7px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.parallel-add-actions button:hover {
+  border-color: rgb(121 80 242 / 42%);
+  background: #efe9ff;
+}
+
+.parallel-add-actions button:active {
+  transform: translateY(1px);
 }
 
 .text-token {
@@ -572,13 +875,13 @@ async function copyTurnText() {
   align-items: center;
   overflow: hidden;
   border-radius: 4px;
-  margin: 0 2px;
-  padding: 3px 6px;
+  margin: 0 1px;
+  padding: 2px 5px;
   background: #8d96a6;
   color: #fff;
   font-size: 11px;
   font-weight: 700;
-  line-height: 1.3;
+  line-height: 1.2;
   text-overflow: ellipsis;
   vertical-align: middle;
   white-space: nowrap;
@@ -636,6 +939,7 @@ async function copyTurnText() {
 .editable-lines { display: grid; gap: 7px; }
 
 .editable-line {
+  position: relative;
   display: flex;
   min-height: 34px;
   flex-wrap: wrap;
@@ -694,6 +998,72 @@ async function copyTurnText() {
   border-color: transparent;
   background: #8d96a6;
   color: #fff;
+}
+
+.annotation-slot.tag-overlap,
+.symbol-chip.tag-overlap { background: #4dabf7; color: #fff; }
+.annotation-slot.tag-latching,
+.symbol-chip.tag-latching { background: #20c997; color: #fff; }
+.annotation-slot.tag-elongation,
+.symbol-chip.tag-elongation { background: #f59f00; color: #fff; }
+.annotation-slot.tag-microPause,
+.annotation-slot.tag-shortPause,
+.annotation-slot.tag-mediumPause,
+.annotation-slot.tag-longPause,
+.annotation-slot.tag-timedPause,
+.symbol-chip.tag-microPause,
+.symbol-chip.tag-shortPause,
+.symbol-chip.tag-mediumPause,
+.symbol-chip.tag-longPause,
+.symbol-chip.tag-timedPause { background: #868e96; color: #fff; }
+.annotation-slot.tag-prosody,
+.symbol-chip.tag-prosody { background: #7950f2; color: #fff; }
+.annotation-slot.tag-laughter,
+.symbol-chip.tag-laughter { background: #e64980; color: #fff; }
+.annotation-slot.tag-nonverbal,
+.symbol-chip.tag-nonverbal { background: #51cf66; color: #fff; }
+.annotation-slot.tag-breathing,
+.annotation-slot.tag-cutoff,
+.symbol-chip.tag-breathing,
+.symbol-chip.tag-cutoff { background: #15aabf; color: #fff; }
+.annotation-slot.tag-glottalStop,
+.symbol-chip.tag-glottalStop { background: #e64980; color: #fff; }
+.annotation-slot.tag-uncertain,
+.symbol-chip.tag-uncertain { background: #f08c00; color: #fff; }
+.annotation-slot.tag-unknown,
+.symbol-chip.tag-unknown { background: #495057; color: #fff; }
+
+.recent-symbol-bubble {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 8px;
+  z-index: 8;
+  display: flex;
+  max-width: min(360px, calc(100vw - 72px));
+  flex-wrap: wrap;
+  gap: 4px;
+  border: 1px solid rgb(36 42 54 / 10%);
+  border-radius: 8px;
+  background: #fff;
+  padding: 5px;
+  box-shadow: 0 8px 18px rgb(36 42 54 / 14%);
+}
+
+.symbol-chip {
+  border: 0;
+  border-radius: 5px;
+  background: #8d96a6;
+  color: #fff;
+  cursor: pointer;
+  padding: 4px 7px;
+  font-size: 10px;
+  font-weight: 760;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.symbol-chip:hover {
+  filter: brightness(0.94);
 }
 
 .editor-actions {
