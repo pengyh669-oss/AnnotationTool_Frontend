@@ -7,6 +7,7 @@ export interface UploadHistoryItem {
   audioFilename?: string
   audioPath?: string
   uploadedAt: string
+  committedAt?: string
   variant?: 'source' | 'draft'
   sourceFilename?: string
   sourcePath?: string
@@ -87,15 +88,20 @@ export interface CorpusExportResult {
   success: boolean
   filename?: string
   path?: string
+  committedAt?: string
+  historyCleared?: boolean
+  removedHistoryPaths?: string[]
   error?: string
 }
 
 export async function exportAnnotatedCorpus(
   sourceFilename: string,
+  sourcePath: string,
   turns: ParsedCorpusTurn[],
 ): Promise<CorpusExportResult> {
   const response = await axios.post<CorpusExportResult>('/api/corpus/export', {
     sourceFilename,
+    sourcePath,
     turns: turns.map(turn => ({
       time: turn.rawTime,
       speaker: turn.speaker,

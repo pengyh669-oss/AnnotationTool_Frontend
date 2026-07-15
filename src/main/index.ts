@@ -1,13 +1,16 @@
 import { app, BrowserWindow, dialog, ipcMain, protocol } from 'electron'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from 'node:fs'
-import { basename, extname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { config as loadEnv } from 'dotenv'
 import { randomUUID } from 'node:crypto'
+import { ProjectStorage } from './projectStorage'
 
 type ApiKeyRecord = { id: string; name: string; key: string }
-type ProjectMeta = { id: string; name: string; createdAt: string; updatedAt: string; jsonFilename: string; audioFilename: string }
 
 const DEV_STORAGE_ROOT = resolve(process.cwd(), 'storage')
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'annotation-audio', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+])
 const configRoot = () => app.isPackaged ? app.getPath('userData') : DEV_STORAGE_ROOT
 const configPath = () => join(configRoot(), '.env')
 
@@ -32,32 +35,10 @@ function writeSettings(values: Record<string, string>) {
   loadEnv({ path: configPath(), override: true })
 }
 
-function projectsRoot() {
-  return join(readSettings().storageRoot, 'projects')
-}
-
-function projectPath(id: string) {
-  const path = resolve(projectsRoot(), id)
-  if (!path.startsWith(projectsRoot())) throw new Error('Invalid project id')
-  return path
-}
-
-function readProject(id: string): ProjectMeta {
-  return JSON.parse(readFileSync(join(projectPath(id), 'meta.json'), 'utf8')) as ProjectMeta
-}
-
-function listProjects() {
-  ensureDirectory(projectsRoot())
-  return require('node:fs').readdirSync(projectsRoot(), { withFileTypes: true })
-    .filter((entry: { isDirectory: () => boolean }) => entry.isDirectory())
-    .flatMap((entry: { name: string }) => {
-      try { return [readProject(entry.name)] } catch { return [] }
-    })
-    .sort((a: ProjectMeta, b: ProjectMeta) => b.updatedAt.localeCompare(a.updatedAt))
-}
+const projectStorage = new ProjectStorage(() => readSettings().storageRoot)
 
 function revealKey(record: ApiKeyRecord) {
-  return { id: record.id, name: record.name, maskedKey: record.key.length > 8 ? `${record.key.slice(0, 4)}${'•'.repeat(8)}${record.key.slice(-4)}` : '••••••••' }
+  return { id: record.id, name: record.name, maskedKey: record.key.length > 8 ? `${record.key.slice(0, 4)}${'•'.repeat(8)}${record.key.slice(-4)}` : '••••••••', active: process.env.ANNOTATION_TOOL_ACTIVE_KEY_ID === record.id }
 }
 
 function registerIpc() {
@@ -65,31 +46,23 @@ function registerIpc() {
   ipcMain.handle('settings:pick-storage', async () => {
     const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
     if (result.canceled || !result.filePaths[0]) return null
-    writeSettings({ ANNOTATION_TOOL_STORAGE_ROOT: result.filePaths[0] })
-    ensureDirectory(join(result.filePaths[0], 'projects'))
-    return result.filePaths[0]
+    const previousRoot = readSettings().storageRoot
+    const migratedRoot = projectStorage.migrateStorage(result.filePaths[0])
+    writeSettings({ ANNOTATION_TOOL_STORAGE_ROOT: migratedRoot })
+    if (resolve(previousRoot) !== resolve(migratedRoot)) projectStorage.removeManagedData(previousRoot)
+    return migratedRoot
   })
-  ipcMain.handle('projects:list', () => listProjects())
+  ipcMain.handle('projects:list', () => projectStorage.list())
   ipcMain.handle('projects:pick-file', async (_event, kind: 'json' | 'audio') => {
     const filters = kind === 'json' ? [{ name: 'JSON', extensions: ['json'] }] : [{ name: 'Audio', extensions: ['wav', 'mp3', 'm4a', 'aac', 'ogg', 'flac', 'webm'] }]
     const result = await dialog.showOpenDialog({ properties: ['openFile'], filters })
     if (result.canceled || !result.filePaths[0]) return null
     return { path: result.filePaths[0], name: basename(result.filePaths[0]) }
   })
-  ipcMain.handle('projects:create', (_event, jsonPath: string, audioPath: string) => {
-    if (!jsonPath || !audioPath || extname(jsonPath).toLowerCase() !== '.json') throw new Error('请选择 JSON 和音频文件')
-    JSON.parse(readFileSync(jsonPath, 'utf8'))
-    const id = randomUUID()
-    const root = projectPath(id)
-    ensureDirectory(join(root, 'revisions'))
-    ensureDirectory(join(root, 'exports'))
-    const now = new Date().toISOString()
-    const meta: ProjectMeta = { id, name: basename(jsonPath, '.json'), createdAt: now, updatedAt: now, jsonFilename: basename(jsonPath), audioFilename: basename(audioPath) }
-    copyFileSync(jsonPath, join(root, 'source.json'))
-    copyFileSync(audioPath, join(root, `audio${extname(audioPath).toLowerCase()}`))
-    writeFileSync(join(root, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8')
-    return meta
-  })
+  ipcMain.handle('projects:stage-file', (_event, kind: 'json' | 'audio', sourcePath: string, pendingId?: string) => projectStorage.stageFile(kind, sourcePath, pendingId))
+  ipcMain.handle('projects:open', (_event, id: string) => projectStorage.open(id))
+  ipcMain.handle('projects:save-json', (_event, id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => projectStorage.saveJson(id, type, turns))
+  ipcMain.handle('projects:download-url', (_event, audioUrl: string) => projectStorage.downloadFromUrl(audioUrl))
   ipcMain.handle('keys:list', () => {
     readSettings()
     try { return (JSON.parse(process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]') as ApiKeyRecord[]).map(revealKey) } catch { return [] }
@@ -104,18 +77,62 @@ function registerIpc() {
     writeSettings({ ANNOTATION_TOOL_API_KEYS_JSON: JSON.stringify(keys) })
     return keys.map(revealKey)
   })
+  ipcMain.handle('keys:activate', (_event, id: string) => {
+    readSettings()
+    const keys = JSON.parse(process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]') as ApiKeyRecord[]
+    if (!keys.some(item => item.id === id)) throw new Error('未找到该 API Key')
+    writeSettings({ ANNOTATION_TOOL_ACTIVE_KEY_ID: id })
+    return keys.map(revealKey)
+  })
+  ipcMain.handle('keys:reveal', (_event, id: string) => {
+    readSettings()
+    const keys = JSON.parse(process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]') as ApiKeyRecord[]
+    const key = keys.find(item => item.id === id)
+    if (!key) throw new Error('未找到该 API Key')
+    return key.key
+  })
 }
 
 function createWindow() {
-  const window = new BrowserWindow({ width: 1440, height: 960, minWidth: 1100, minHeight: 720, webPreferences: { preload: join(__dirname, '../preload/index.mjs'), contextIsolation: true, nodeIntegration: false } })
+  const window = new BrowserWindow({
+    width: 1440,
+    height: 960,
+    minWidth: 1100,
+    minHeight: 720,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.mjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  })
   if (process.env.ELECTRON_RENDERER_URL) window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else window.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
 app.whenReady().then(() => {
-  protocol.registerFileProtocol('annotation-file', (request, callback) => callback({ path: decodeURIComponent(request.url.replace('annotation-file://', '')) }))
+  // Create the configured local workspace at startup so users can find it
+  // immediately during development, before they upload their first project.
+  readSettings()
+  protocol.registerFileProtocol('annotation-audio', (request, callback) => {
+    try {
+      const url = new URL(request.url)
+      if (url.hostname !== 'project') throw new Error('Invalid audio URL')
+      callback({ path: projectStorage.audioPath(url.pathname.replace(/^\//, '')) })
+    } catch (error) {
+      callback({ error: -6 })
+    }
+  })
   registerIpc()
   createWindow()
+  setImmediate(() => {
+    try {
+      const result = projectStorage.migrateLegacyPublicData(process.cwd())
+      if (result.importedProjects || result.importedPending) console.info('[storage] 旧数据迁移完成', result)
+    } catch (error) {
+      console.error('[storage] 旧数据迁移失败', error)
+    }
+  })
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
 })
 

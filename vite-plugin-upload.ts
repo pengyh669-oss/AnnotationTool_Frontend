@@ -43,6 +43,7 @@ type UploadHistoryItem = {
   audioFilename?: string
   audioPath?: string
   uploadedAt: string
+  committedAt?: string
   variant?: 'source' | 'draft'
   sourceFilename?: string
   sourcePath?: string
@@ -245,6 +246,72 @@ function getUploadKind(filename: string): SavedUploadFile['kind'] | null {
 
 function toPublicPath(directory: string, filename: string) {
   return `${directory}${encodeURIComponent(filename)}`
+}
+
+function historyItemMatches(item: UploadHistoryItem, sourcePath: string, sourceFilename: string) {
+  const safeFilename = path.basename(sourceFilename || '')
+  if (item.path === sourcePath || (safeFilename && item.filename === safeFilename)) {
+    return true
+  }
+
+  const draftItem = createDraftHistoryItem(item)
+  return Boolean(
+    draftItem &&
+    (draftItem.path === sourcePath || (safeFilename && draftItem.filename === safeFilename)),
+  )
+}
+
+function findUploadHistoryItem(sourcePath: string, sourceFilename: string) {
+  return readUploadHistory().find(item => historyItemMatches(item, sourcePath, sourceFilename)) ?? null
+}
+
+function setHistoryCommitState(
+  sourcePath: string,
+  sourceFilename: string,
+  committedAt: string | null,
+) {
+  let changed = false
+  const nextHistory = readUploadHistory().map(item => {
+    if (!historyItemMatches(item, sourcePath, sourceFilename)) return item
+    changed = true
+    return {
+      ...item,
+      committedAt: committedAt || undefined,
+    }
+  })
+
+  if (changed) writeUploadHistory(nextHistory)
+  return changed
+}
+
+function removeCompletedHistory(sourcePath: string, sourceFilename: string) {
+  const history = readUploadHistory()
+  const matchedItem = history.find(item => historyItemMatches(item, sourcePath, sourceFilename))
+  if (!matchedItem) return []
+
+  const draftItem = createDraftHistoryItem(matchedItem)
+  const removedPaths = [matchedItem.path, draftItem?.path].filter((item): item is string => Boolean(item))
+  const sourceFilePath = resolvePublicJsonPath(matchedItem.path, matchedItem.filename)
+  const draftFilePath = createDraftPathFromSourcePath(matchedItem.path, matchedItem.filename)
+
+  for (const filePath of new Set([sourceFilePath, draftFilePath])) {
+    const resolvedPath = path.resolve(filePath)
+    if (
+      (resolvedPath === HISTORY_UPLOAD_DIR || resolvedPath.startsWith(HISTORY_UPLOAD_DIR + path.sep)) &&
+      fs.existsSync(resolvedPath)
+    ) {
+      fs.unlinkSync(resolvedPath)
+    }
+  }
+
+  writeUploadHistory(history.filter(item => item !== matchedItem))
+  writeAudioHistory(
+    readAudioHistory().filter(item => {
+      return item.jsonPath !== matchedItem.path && item.jsonFilename !== matchedItem.filename
+    }),
+  )
+
+  return removedPaths
 }
 
 function resolvePublicAudioPath(publicAudioPath: string) {
@@ -589,16 +656,24 @@ export function uploadPlugin(): Plugin {
         })
         req.on('end', () => {
           try {
-            const { sourceFilename, turns } = parseCorpusWritePayload(chunks)
+            const { sourceFilename, sourcePath, turns } = parseCorpusWritePayload(chunks)
+            const historyItem = findUploadHistoryItem(sourcePath, sourceFilename)
+
+            if (historyItem && !historyItem.committedAt) {
+              throw new Error('请先提交修改后再导出 JSON')
+            }
 
             ensureUploadDir()
             const filename = createExportFilename(sourceFilename)
             fs.writeFileSync(path.join(UPLOAD_DIR, filename), JSON.stringify(turns, null, 2), 'utf8')
+            const removedHistoryPaths = removeCompletedHistory(sourcePath, sourceFilename)
 
             writeJsonResponse(res, 200, {
               success: true,
               filename,
               path: toPublicPath('/data/', filename),
+              historyCleared: true,
+              removedHistoryPaths,
             })
           } catch (err: unknown) {
             const message = err instanceof Error ? err.message : 'JSON export failed'
@@ -620,12 +695,16 @@ export function uploadPlugin(): Plugin {
             const { sourceFilename, sourcePath, turns } = parseCorpusWritePayload(chunks)
 
             ensureUploadDir()
-            const draftPath = createDraftPathFromSourcePath(sourcePath, sourceFilename)
+            const historyItem = findUploadHistoryItem(sourcePath, sourceFilename)
+            const draftPath = historyItem
+              ? createDraftPathFromSourcePath(historyItem.path, historyItem.filename)
+              : createDraftPathFromSourcePath(sourcePath, sourceFilename)
             const filename = path.basename(draftPath)
             fs.writeFileSync(draftPath, JSON.stringify(turns, null, 2), 'utf8')
             const publicPath = draftPath.startsWith(HISTORY_UPLOAD_DIR + path.sep)
               ? toPublicPath('/old_data/uploads/', filename)
               : toPublicPath('/data/', filename)
+            setHistoryCommitState(sourcePath, sourceFilename, null)
 
             writeJsonResponse(res, 200, {
               success: true,
@@ -650,22 +729,36 @@ export function uploadPlugin(): Plugin {
         req.on('end', () => {
           try {
             const { sourceFilename, sourcePath, turns } = parseCorpusWritePayload(chunks)
+            const historyItem = findUploadHistoryItem(sourcePath, sourceFilename)
             const targetPath = resolvePublicJsonPath(sourcePath, sourceFilename)
-            const draftPath = createDraftPathFromSourcePath(sourcePath, sourceFilename)
+            const draftPath = historyItem
+              ? createDraftPathFromSourcePath(historyItem.path, historyItem.filename)
+              : createDraftPathFromSourcePath(sourcePath, sourceFilename)
 
             ensureUploadDir()
             fs.writeFileSync(draftPath, JSON.stringify(turns, null, 2), 'utf8')
-            fs.copyFileSync(draftPath, targetPath)
+            if (draftPath !== targetPath) {
+              fs.copyFileSync(draftPath, targetPath)
+            }
+            if (historyItem) {
+              const historySourcePath = resolvePublicJsonPath(historyItem.path, historyItem.filename)
+              if (historySourcePath !== targetPath) {
+                fs.copyFileSync(draftPath, historySourcePath)
+              }
+            }
 
             const filename = path.basename(targetPath)
             const publicPath = targetPath.startsWith(HISTORY_UPLOAD_DIR + path.sep)
               ? toPublicPath('/old_data/uploads/', filename)
               : toPublicPath('/data/', filename)
+            const committedAt = new Date().toISOString()
+            setHistoryCommitState(sourcePath, sourceFilename, committedAt)
 
             writeJsonResponse(res, 200, {
               success: true,
               filename,
               path: publicPath,
+              committedAt,
             })
           } catch (err: unknown) {
             const message = err instanceof Error ? err.message : 'JSON commit failed'
