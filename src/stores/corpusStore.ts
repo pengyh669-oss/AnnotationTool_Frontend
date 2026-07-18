@@ -188,6 +188,55 @@ export const useCorpusStore = defineStore('corpus', {
       return id
     },
 
+    splitTurnIntoParallel(
+      turnId: string,
+      originalRawText: string,
+      parallelRawText: string,
+      speaker: string | null,
+    ) {
+      const index = this.turns.findIndex(item => item.id === turnId)
+      if (index === -1 || !parallelRawText) return null
+
+      const original = this.turns[index]
+      const originalParsed = parseLinguisticText(originalRawText, original.line)
+      const id = this.createParallelTurnId(original.id)
+      const line = this.createParallelLine(original.line)
+      const parallelParsed = parseLinguisticText(parallelRawText, line)
+
+      original.speaker = speaker
+      original.resolvedSpeaker = speaker
+      original.rawText = originalRawText
+      original.cleanText = originalParsed.cleanText
+      original.tags = originalParsed.tags
+      original.warnings = originalParsed.warnings
+      original.status = originalParsed.warnings.length > 0 ? 'problem' : original.status
+
+      const parallelTurn: ParsedCorpusTurn = {
+        ...original,
+        id,
+        line,
+        contentIndex: original.contentIndex === null
+          ? null
+          : original.contentIndex + (line - original.line),
+        rawText: parallelRawText,
+        cleanText: parallelParsed.cleanText,
+        tags: parallelParsed.tags,
+        warnings: parallelParsed.warnings,
+        status: parallelParsed.warnings.length > 0 ? 'problem' : 'unchecked',
+      }
+
+      this.turns.splice(index + 1, 0, parallelTurn)
+      for (const id of [original.id, parallelTurn.id]) {
+        if (!this.dirtyIds.includes(id)) this.dirtyIds.push(id)
+      }
+      this.problemIds = this.turns
+        .filter(item => item.warnings.length > 0)
+        .map(item => item.id)
+      this.hasUnsavedChanges = true
+      this.lastModifiedTurnId = parallelTurn.id
+      return parallelTurn.id
+    },
+
     discardTurn(turnId: string) {
       const index = this.turns.findIndex(item => item.id === turnId)
       if (index === -1) return

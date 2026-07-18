@@ -2,6 +2,7 @@ import {
   copyFileSync,
   closeSync,
   cpSync,
+  createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
@@ -15,10 +16,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { copyFile, rm, stat } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { basename, extname, join, resolve, sep } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { createWavPeaks } from './audioPeaks'
 
 export type ProjectStatus =
   | 'waiting_audio'
@@ -44,6 +47,7 @@ export type ProjectMeta = {
   updatedAt: string
   jsonFilename?: string
   audioFilename?: string
+  audioId?: string
   sourceUrl?: string
   error?: string
   artifacts: Artifact[]
@@ -65,11 +69,57 @@ export type StageResult = {
   opened?: { project: ProjectDescriptor; corpus: unknown }
 }
 
+export type GeneratedAnnotationLine = {
+  time: string
+  speaker: string
+  text: string
+}
+
+export type AudioUrlRecognizer = (audioUrl: string) => Promise<GeneratedAnnotationLine[]>
+
 const AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.m4a', '.aac', '.ogg', '.flac', '.webm'])
 const MAX_REMOTE_AUDIO_BYTES = 2 * 1024 * 1024 * 1024
+const VOLC_WAV_FORMAT_ERROR = 'AI 生成首版仅支持 PCM WAV 44.1kHz、16-bit、双声道音频 URL'
 
 function ensureDirectory(path: string) {
   if (!existsSync(path)) mkdirSync(path, { recursive: true })
+}
+
+function validateVolcWavFormat(path: string) {
+  const file = openSync(path, 'r')
+  try {
+    const riffHeader = Buffer.alloc(12)
+    if (readSync(file, riffHeader, 0, riffHeader.length, 0) !== riffHeader.length
+      || riffHeader.toString('ascii', 0, 4) !== 'RIFF'
+      || riffHeader.toString('ascii', 8, 12) !== 'WAVE') {
+      throw new Error(VOLC_WAV_FORMAT_ERROR)
+    }
+
+    const fileSize = statSync(path).size
+    const chunkHeader = Buffer.alloc(8)
+    let position = 12
+    while (position + chunkHeader.length <= fileSize && position < 1024 * 1024) {
+      if (readSync(file, chunkHeader, 0, chunkHeader.length, position) !== chunkHeader.length) break
+      const chunkId = chunkHeader.toString('ascii', 0, 4)
+      const chunkSize = chunkHeader.readUInt32LE(4)
+      if (chunkId === 'fmt ') {
+        if (chunkSize < 16 || position + 8 + chunkSize > fileSize) throw new Error(VOLC_WAV_FORMAT_ERROR)
+        const format = Buffer.alloc(16)
+        if (readSync(file, format, 0, format.length, position + 8) !== format.length) throw new Error(VOLC_WAV_FORMAT_ERROR)
+        const isExpectedFormat = format.readUInt16LE(0) === 1
+          && format.readUInt16LE(2) === 2
+          && format.readUInt32LE(4) === 44_100
+          && format.readUInt16LE(14) === 16
+        if (!isExpectedFormat) throw new Error(VOLC_WAV_FORMAT_ERROR)
+        return
+      }
+      if (chunkId === 'data') break
+      position += 8 + chunkSize + (chunkSize % 2)
+    }
+    throw new Error(VOLC_WAV_FORMAT_ERROR)
+  } finally {
+    closeSync(file)
+  }
 }
 
 function safeId(id: string) {
@@ -90,6 +140,12 @@ function hashFile(path: string) {
   } finally {
     closeSync(file)
   }
+  return hash.digest('hex')
+}
+
+async function hashFileAsync(path: string) {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(path)) hash.update(chunk)
   return hash.digest('hex')
 }
 
@@ -141,6 +197,12 @@ function audioExtensionFromUrl(url: URL, contentType: string) {
   return typeMap[contentType.split(';')[0].trim().toLowerCase()] || '.audio'
 }
 
+function normalizeSourceUrl(sourceUrl: string) {
+  const url = new URL(sourceUrl)
+  url.hash = ''
+  return url.toString()
+}
+
 export class ProjectStorage {
   constructor(private readonly getStorageRoot: () => string) {}
 
@@ -162,6 +224,59 @@ export class ProjectStorage {
 
   private pendingPath(id: string) {
     return join(this.pendingRoot(), safeId(id))
+  }
+
+  private audioRoot() {
+    const root = join(this.getStorageRoot(), 'audio-library')
+    ensureDirectory(root)
+    return root
+  }
+
+  private sharedAudioPath(audioId: string) {
+    if (!/^[a-f0-9]{64}$/i.test(audioId)) throw new Error('无效的共享音频 ID')
+    const filename = readdirSync(this.audioRoot()).find(name => name.startsWith(`${audioId}.`))
+    if (!filename) throw new Error('未找到共享音频')
+    return join(this.audioRoot(), filename)
+  }
+
+  private storeSharedAudio(sourcePath: string) {
+    const extension = extname(sourcePath).toLowerCase()
+    if (!AUDIO_EXTENSIONS.has(extension)) throw new Error('不支持该音频格式')
+    const audioId = hashFile(sourcePath)
+    const target = join(this.audioRoot(), `${audioId}${extension}`)
+    if (!existsSync(target)) verifiedCopy(sourcePath, target)
+    return audioId
+  }
+
+  private async storeSharedAudioAsync(sourcePath: string) {
+    const extension = extname(sourcePath).toLowerCase()
+    if (!AUDIO_EXTENSIONS.has(extension)) throw new Error('不支持该音频格式')
+    const audioId = await hashFileAsync(sourcePath)
+    const target = join(this.audioRoot(), `${audioId}${extension}`)
+    if (existsSync(target)) return audioId
+
+    await copyFile(sourcePath, target)
+    const [sourceStat, targetStat, targetHash] = await Promise.all([
+      stat(sourcePath),
+      stat(target),
+      hashFileAsync(target),
+    ])
+    if (sourceStat.size !== targetStat.size || targetHash !== audioId) {
+      await rm(target, { force: true })
+      throw new Error(`文件复制校验失败：${basename(sourcePath)}`)
+    }
+    return audioId
+  }
+
+  private releaseSharedAudio(audioId: string) {
+    const stillReferenced = readdirSync(this.projectsRoot(), { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .some(entry => {
+        try { return this.readProject(entry.name).audioId === audioId } catch { return false }
+      })
+    if (stillReferenced) return
+    const path = this.sharedAudioPath(audioId)
+    rmSync(path, { force: true, maxRetries: 3, retryDelay: 100 })
   }
 
   private writeProject(meta: ProjectMeta) {
@@ -186,6 +301,29 @@ export class ProjectStorage {
     }
   }
 
+  private findReusableUrlProject(sourceUrl: string) {
+    const normalizedUrl = normalizeSourceUrl(sourceUrl)
+    return readdirSync(this.projectsRoot(), { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .flatMap(entry => {
+        try {
+          const meta = this.readProject(entry.name)
+          if (
+            meta.sourceType !== 'url'
+            || meta.status !== 'ready'
+            || !meta.sourceUrl
+            || normalizeSourceUrl(meta.sourceUrl) !== normalizedUrl
+            || !existsSync(join(this.projectRoot(meta.id), 'source.json'))
+          ) return []
+          this.audioPath(meta.id)
+          return [meta]
+        } catch {
+          return []
+        }
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+  }
+
   private createProjectFromFiles(jsonPath: string, audioPath: string, sourceType: 'local' | 'url' = 'local') {
     const corpus = JSON.parse(readFileSync(jsonPath, 'utf8')) as unknown
     const audioExtension = extname(audioPath).toLowerCase()
@@ -196,7 +334,7 @@ export class ProjectStorage {
     ensureDirectory(join(root, 'revisions'))
     ensureDirectory(join(root, 'exports'))
     verifiedCopy(jsonPath, join(root, 'source.json'))
-    verifiedCopy(audioPath, join(root, `audio${audioExtension}`))
+    const audioId = this.storeSharedAudio(audioPath)
     const now = new Date().toISOString()
     const meta: ProjectMeta = {
       id,
@@ -207,6 +345,7 @@ export class ProjectStorage {
       updatedAt: now,
       jsonFilename: basename(jsonPath),
       audioFilename: basename(audioPath),
+      audioId,
       artifacts: [],
     }
     this.writeProject(meta)
@@ -239,6 +378,69 @@ export class ProjectStorage {
       project: this.descriptor(meta),
       corpus: JSON.parse(readFileSync(join(this.projectRoot(id), 'source.json'), 'utf8')) as unknown,
     }
+  }
+
+  remove(id: string) {
+    const projectPath = this.projectRoot(id)
+    const pendingPath = this.pendingPath(id)
+    if (existsSync(projectPath)) {
+      const meta = this.readProject(id)
+      rmSync(projectPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      if (existsSync(projectPath)) throw new Error('删除历史记录失败')
+      if (meta.audioId) this.releaseSharedAudio(meta.audioId)
+      return
+    }
+    if (!existsSync(pendingPath)) throw new Error('未找到该历史记录')
+    rmSync(pendingPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+    if (existsSync(pendingPath)) throw new Error('删除历史记录失败')
+  }
+
+  async migrateAudioLibrary(onProgress?: (progress: { current: number; total: number; projectName: string }) => void) {
+    const candidates = readdirSync(this.projectsRoot(), { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .flatMap(entry => {
+        try {
+          const meta = this.readProject(entry.name)
+          if (meta.audioId || !meta.audioFilename) return []
+          const legacyAudio = readdirSync(this.projectRoot(meta.id)).find(name => name.startsWith('audio.'))
+          return legacyAudio ? [{ meta, legacyPath: join(this.projectRoot(meta.id), legacyAudio) }] : []
+        } catch {
+          return []
+        }
+      })
+    let migrated = 0
+    for (const [index, candidate] of candidates.entries()) {
+      onProgress?.({ current: index, total: candidates.length, projectName: candidate.meta.name })
+      try {
+        candidate.meta.audioId = await this.storeSharedAudioAsync(candidate.legacyPath)
+        this.writeProject(candidate.meta)
+        await rm(candidate.legacyPath, { force: true, maxRetries: 3, retryDelay: 100 })
+        migrated += 1
+      } catch {
+        // Keep a legacy project untouched when it cannot be migrated safely.
+      }
+      onProgress?.({ current: index + 1, total: candidates.length, projectName: candidate.meta.name })
+      await new Promise<void>(resolveNext => setImmediate(resolveNext))
+    }
+    return migrated
+  }
+
+  recoverInterruptedProjects() {
+    let recovered = 0
+    for (const entry of readdirSync(this.projectsRoot(), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      try {
+        const meta = this.readProject(entry.name)
+        if (meta.status !== 'downloading' && meta.status !== 'processing') continue
+        meta.status = 'failed'
+        meta.error = '上次处理被应用退出中断，请重新提交音频 URL'
+        this.writeProject(meta)
+        recovered += 1
+      } catch {
+        // Ignore unrelated or incomplete folders; list() already filters them out.
+      }
+    }
+    return recovered
   }
 
   stageFile(kind: 'json' | 'audio', sourcePath: string, pendingId?: string): StageResult {
@@ -298,14 +500,23 @@ export class ProjectStorage {
   audioPath(id: string) {
     const meta = this.readProject(id)
     if (!meta.audioFilename) throw new Error('项目缺少音频')
+    if (meta.audioId) return this.sharedAudioPath(meta.audioId)
     const filename = readdirSync(this.projectRoot(id)).find(name => name.startsWith('audio.'))
     if (!filename) throw new Error('未找到项目音频')
     return join(this.projectRoot(id), filename)
   }
 
-  async downloadFromUrl(sourceUrl: string) {
+  audioPeaks(id: string) {
+    return createWavPeaks(this.audioPath(id))
+  }
+
+  async downloadFromUrl(sourceUrl: string, recognize: AudioUrlRecognizer) {
     const url = new URL(sourceUrl)
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('请输入有效的 HTTP 或 HTTPS 音频 URL')
+    const reusableProject = this.findReusableUrlProject(sourceUrl)
+    if (reusableProject) return { success: true as const, ...this.open(reusableProject.id), reused: true as const }
+
+    const normalizedSourceUrl = normalizeSourceUrl(sourceUrl)
     const id = randomUUID()
     const root = this.projectRoot(id)
     ensureDirectory(join(root, 'revisions'))
@@ -316,13 +527,17 @@ export class ProjectStorage {
       name: basename(url.pathname, extname(url.pathname)) || `url-audio-${id.slice(0, 8)}`,
       sourceType: 'url',
       status: 'downloading',
-      sourceUrl,
+      sourceUrl: normalizedSourceUrl,
       createdAt: now,
       updatedAt: now,
       artifacts: [],
     }
     this.writeProject(meta)
 
+    let failureCode = 'DOWNLOAD_FAILED'
+    const temporaryAudioPath = join(root, 'audio.download')
+    const temporaryJsonPath = join(root, 'source.json.tmp')
+    let downloadedAudioPath = ''
     try {
       const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(120_000) })
       if (!response.ok || !response.body) throw new Error(`下载音频失败：HTTP ${response.status}`)
@@ -331,7 +546,6 @@ export class ProjectStorage {
       const contentType = response.headers.get('content-type') || ''
       const extension = audioExtensionFromUrl(url, contentType)
       if (!AUDIO_EXTENSIONS.has(extension)) throw new Error('无法确定远程音频格式，请使用带音频扩展名的 URL')
-      const temporaryPath = join(root, 'audio.download')
       let downloaded = 0
       const limiter = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
@@ -340,24 +554,58 @@ export class ProjectStorage {
           else callback(null, chunk)
         },
       })
-      await pipeline(Readable.fromWeb(response.body as never), limiter, createWriteStream(temporaryPath))
-      const audioPath = join(root, `audio${extension}`)
-      renameSync(temporaryPath, audioPath)
+      await pipeline(Readable.fromWeb(response.body as never), limiter, createWriteStream(temporaryAudioPath))
+      downloadedAudioPath = join(root, `audio${extension}`)
+      renameSync(temporaryAudioPath, downloadedAudioPath)
+      const audioPath = downloadedAudioPath
       meta.audioFilename = basename(url.pathname) || basename(audioPath)
-      meta.status = 'failed'
-      meta.error = '音频已保存，语音识别服务尚未配置'
+      if (extension !== '.wav') {
+        failureCode = 'UNSUPPORTED_ASR_AUDIO'
+        throw new Error(VOLC_WAV_FORMAT_ERROR)
+      }
+      failureCode = 'UNSUPPORTED_ASR_AUDIO'
+      validateVolcWavFormat(audioPath)
+      meta.audioId = this.storeSharedAudio(audioPath)
+      rmSync(audioPath, { force: true })
+      downloadedAudioPath = ''
+
+      meta.status = 'processing'
+      delete meta.error
+      this.writeProject(meta)
+
+      failureCode = 'ASR_FAILED'
+      const annotations = await recognize(normalizedSourceUrl)
+      if (!Array.isArray(annotations) || annotations.some(line => (
+        !line || typeof line.time !== 'string' || typeof line.speaker !== 'string' || typeof line.text !== 'string'
+      ))) {
+        failureCode = 'ASR_RESULT_INVALID'
+        throw new Error('ASR 后端返回的标注 JSON 格式无效')
+      }
+
+      failureCode = 'JSON_SAVE_FAILED'
+      writeFileSync(temporaryJsonPath, JSON.stringify(annotations, null, 2), 'utf8')
+      renameSync(temporaryJsonPath, join(root, 'source.json'))
+      meta.jsonFilename = 'source.json'
+      meta.status = 'ready'
+      delete meta.error
       this.writeProject(meta)
       return {
-        success: false as const,
-        code: 'RECOGNITION_NOT_CONFIGURED',
-        error: meta.error,
+        success: true as const,
+        reused: false as const,
         project: this.descriptor(meta),
+        corpus: annotations,
       }
     } catch (error) {
+      rmSync(temporaryAudioPath, { force: true })
+      if (downloadedAudioPath) rmSync(downloadedAudioPath, { force: true })
+      rmSync(temporaryJsonPath, { force: true })
       meta.status = 'failed'
       meta.error = error instanceof Error ? error.message : '下载音频失败'
       this.writeProject(meta)
-      return { success: false as const, code: 'DOWNLOAD_FAILED', error: meta.error, project: this.descriptor(meta) }
+      const errorCode = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+        ? error.code
+        : failureCode
+      return { success: false as const, code: errorCode, error: meta.error, project: this.descriptor(meta) }
     }
   }
 

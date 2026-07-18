@@ -42,10 +42,6 @@ export type AnnotationGenerationResult =
 export async function generateAnnotationFromAudioUrl(
   audioUrl: string,
 ): Promise<AnnotationGenerationResult> {
-  if (window.annotationDesktop) {
-    return window.annotationDesktop.downloadAudioUrl(audioUrl)
-  }
-
   try {
     const response = await axios.post<AnnotationGenerationResult>('/api/annotation/generate', {
       audioUrl,

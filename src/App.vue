@@ -1,8 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import AudioWaveform from '@/components/AudioWaveform.vue'
-import CorpusPanel from '@/components/CorpusPanel.vue'
-import PersonalCenter from '@/components/PersonalCenter.vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type AudioWaveformComponent from '@/components/AudioWaveform.vue'
 import { useCorpusStore } from '@/stores/corpusStore'
 import {
   defaultAnnotationSymbols,
@@ -28,9 +26,14 @@ import type { ParsedCorpusTurn, RawCorpusInput } from '@/types/corpus'
 
 type UploadedPayload = NonNullable<UploadResult['data']>
 type DesktopProjectOpenResult = Awaited<ReturnType<Window['annotationDesktop']['openProject']>>
+type StartupStatus = Awaited<ReturnType<Window['annotationDesktop']['getStartupStatus']>>
+
+const AudioWaveform = defineAsyncComponent(() => import('@/components/AudioWaveform.vue'))
+const CorpusPanel = defineAsyncComponent(() => import('@/components/CorpusPanel.vue'))
+const PersonalCenter = defineAsyncComponent(() => import('@/components/PersonalCenter.vue'))
 
 const corpusStore = useCorpusStore()
-const audioRef = ref<InstanceType<typeof AudioWaveform> | null>(null)
+const audioRef = ref<InstanceType<typeof AudioWaveformComponent> | null>(null)
 const jsonUploadInputRef = ref<HTMLInputElement | null>(null)
 const audioUploadInputRef = ref<HTMLInputElement | null>(null)
 const warningCount = computed(() => corpusStore.allWarnings.length)
@@ -61,6 +64,38 @@ const lastDraftLocation = ref<{ turnId: string; timeLabel: string; savedAt: stri
 const draftSearchJumpTurnId = ref<string | null>(null)
 const committedForExport = ref(false)
 const currentDesktopProjectId = ref('')
+const startupVisible = ref(true)
+const startupStatus = ref<StartupStatus>({
+  phase: 'starting',
+  current: 0,
+  total: 0,
+  message: '正在启动 AnnotationTool…',
+})
+const startupProgress = computed(() => {
+  if (startupStatus.value.phase === 'ready') return 100
+  if (!startupStatus.value.total) return 8
+  return Math.min(96, Math.max(8, Math.round((startupStatus.value.current / startupStatus.value.total) * 100)))
+})
+let stopStartupStatusListener: (() => void) | null = null
+let workspaceInitialized = false
+const startupShownAt = performance.now()
+
+const appearanceThemeQuery = window.matchMedia('(prefers-color-scheme: dark)')
+
+function applySavedAppearance() {
+  const preference = localStorage.getItem('annotation-tool:theme-preference')
+  const fontSize = localStorage.getItem('annotation-tool:font-size-preference')
+  const theme = preference === 'dark' || preference === 'light'
+    ? preference
+    : (appearanceThemeQuery.matches ? 'dark' : 'light')
+  const fontSizeValue = fontSize === 'small' ? '14px' : fontSize === 'large' ? '17px' : '15px'
+  document.documentElement.dataset.theme = theme
+  document.documentElement.style.setProperty('--app-font-size', fontSizeValue)
+}
+
+function syncSystemAppearance() {
+  if (localStorage.getItem('annotation-tool:theme-preference') === 'system') applySavedAppearance()
+}
 
 function draftLocationStorageKey(sourcePath = currentJsonPath.value) {
   return `annotation-tool:last-draft-location:${sourcePath}`
@@ -318,8 +353,36 @@ async function commitJsonChanges() {
   }
 }
 
-onMounted(() => {
+async function finishStartup() {
+  if (workspaceInitialized) return
+  workspaceInitialized = true
+  const remaining = Math.max(0, 900 - (performance.now() - startupShownAt))
+  if (remaining) await new Promise(resolveDelay => window.setTimeout(resolveDelay, remaining))
+  startupVisible.value = false
+  await nextTick()
+  if (window.annotationDesktop) await window.annotationDesktop.notifyStartupUiReady().catch(() => undefined)
   void refreshUploadHistory()
+}
+
+function handleStartupStatus(status: StartupStatus) {
+  startupStatus.value = status
+  if (status.phase === 'ready') void finishStartup()
+}
+
+onMounted(() => {
+  applySavedAppearance()
+  appearanceThemeQuery.addEventListener('change', syncSystemAppearance)
+  if (!window.annotationDesktop) {
+    void finishStartup()
+    return
+  }
+  stopStartupStatusListener = window.annotationDesktop.onStartupStatus(handleStartupStatus)
+  void window.annotationDesktop.getStartupStatus().then(handleStartupStatus).catch(() => finishStartup())
+})
+
+onBeforeUnmount(() => {
+  appearanceThemeQuery.removeEventListener('change', syncSystemAppearance)
+  stopStartupStatusListener?.()
 })
 
 watch(
@@ -662,6 +725,24 @@ async function generateAnnotationFromUrl() {
   aiGenerationBusy.value = true
 
   try {
+    if (window.annotationDesktop) {
+      const desktopResult = await window.annotationDesktop.downloadAudioUrl(audioUrl)
+      if (!desktopResult.success) {
+        aiGenerationMessage.value = ''
+        sourceError.value = desktopResult.error
+        return
+      }
+
+      aiGenerationMessage.value = desktopResult.reused ? '已找到已下载的项目，正在复用本地 JSON 与音频...' : 'AI 标注已生成，正在加载 JSON 与音频...'
+      loadDesktopProject({ project: desktopResult.project, corpus: desktopResult.corpus })
+      showAiUrlForm.value = false
+      aiAudioUrl.value = ''
+      aiGenerationMessage.value = desktopResult.reused
+        ? `已复用本地项目：${desktopResult.project.jsonFilename || 'source.json'}`
+        : `AI 标注已生成并加载：${desktopResult.project.jsonFilename || 'source.json'}`
+      return
+    }
+
     const result = await generateAnnotationFromAudioUrl(audioUrl)
 
     if (!result.success) {
@@ -712,8 +793,22 @@ async function openDesktopProject(projectId: string) {
 </script>
 
 <template>
-  <PersonalCenter v-if="showPersonalCenter" @back="showPersonalCenter = false" @open-project="openDesktopProject" />
-  <div v-else class="app">
+  <section v-if="startupVisible" class="startup-screen" aria-live="polite" aria-label="应用启动中">
+    <img class="startup-image" src="/assets/startup-page.jpg" alt="AnnotationTool 华中师范大学数字标注平台">
+    <div class="startup-status-panel">
+      <div class="startup-status-copy">
+        <strong>AnnotationTool</strong>
+        <span>{{ startupStatus.message }}</span>
+      </div>
+      <div class="startup-progress-track" role="progressbar" :aria-valuenow="startupProgress" aria-valuemin="0" aria-valuemax="100">
+        <i :style="{ width: `${startupProgress}%` }"></i>
+      </div>
+      <small>{{ startupProgress }}%</small>
+    </div>
+  </section>
+  <template v-else>
+    <PersonalCenter v-if="showPersonalCenter" @back="showPersonalCenter = false" @open-project="openDesktopProject" />
+    <div v-else class="app">
     <header class="app-bar">
       <div class="title-group">
         <span class="product-mark">AnnotationTool</span>
@@ -741,20 +836,20 @@ async function openDesktopProject(projectId: string) {
         </div>
 
         <button
-          class="personal-center-btn"
-          type="button"
-          title="个人中心"
-          @click="showPersonalCenter = true"
-        >
-          个人中心
-        </button>
-        <button
           class="shortcut-btn"
           type="button"
           title="快捷键"
           @click.stop="showShortcuts = !showShortcuts"
         >
           ?
+        </button>
+        <button
+          class="personal-center-btn"
+          type="button"
+          title="个人中心"
+          @click="showPersonalCenter = true"
+        >
+          个人中心
         </button>
 
         <button
@@ -940,12 +1035,17 @@ async function openDesktopProject(projectId: string) {
     </Teleport>
 
     <AudioWaveform
+      v-if="currentAudioUrl"
       :key="`audio-${loadedSessionKey}`"
       ref="audioRef"
       class="media-deck"
       :audio-url="currentAudioUrl"
       :audio-name="currentAudioSourceDisplay"
     />
+    <section v-else class="media-deck media-deck-placeholder" aria-label="音频尚未加载">
+      <strong>音频尚未加载</strong>
+      <span>选择或打开项目后才会读取音频并生成波形</span>
+    </section>
 
     <main class="main-layout">
       <CorpusPanel
@@ -1014,16 +1114,94 @@ async function openDesktopProject(projectId: string) {
         </div>
       </aside>
     </main>
-  </div>
+    </div>
+  </template>
 </template>
 
 <style scoped>
+.startup-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  overflow: hidden;
+  background: #0a3447;
+}
+
+.startup-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  user-select: none;
+}
+
+.startup-status-panel {
+  position: absolute;
+  right: clamp(24px, 4vw, 64px);
+  bottom: clamp(24px, 4vh, 48px);
+  left: clamp(24px, 4vw, 64px);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 9px 18px;
+  align-items: end;
+  border: 1px solid rgb(179 240 255 / 45%);
+  border-radius: 12px;
+  background: rgb(6 33 46 / 76%);
+  box-shadow: 0 14px 42px rgb(0 18 28 / 34%);
+  color: #f4fbff;
+  padding: 14px 18px;
+  backdrop-filter: blur(12px);
+}
+
+.startup-status-copy {
+  display: flex;
+  min-width: 0;
+  gap: 12px;
+  align-items: baseline;
+}
+
+.startup-status-copy strong {
+  flex: none;
+  font-size: 15px;
+  letter-spacing: .01em;
+}
+
+.startup-status-copy span,
+.startup-status-panel small {
+  color: rgb(226 246 255 / 86%);
+  font-size: 12px;
+}
+
+.startup-status-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.startup-progress-track {
+  grid-column: 1 / -1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgb(199 242 255 / 18%);
+}
+
+.startup-progress-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: #82eaf7;
+  box-shadow: 0 0 14px rgb(95 235 255 / 75%);
+  transition: width 240ms ease;
+}
+
 .app {
   display: flex;
   height: 100dvh;
   flex-direction: column;
-  background: #f4ede2;
-  color: #1d2430;
+  background: var(--app-background);
+  color: var(--app-text);
   overflow: hidden;
 }
 
@@ -1035,7 +1213,7 @@ async function openDesktopProject(projectId: string) {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   border-bottom: 1px solid rgb(36 42 54 / 8%);
-  background: #fff;
+  background: var(--app-surface);
   padding: 0 18px;
 }
 
@@ -1522,6 +1700,27 @@ async function openDesktopProject(projectId: string) {
 
 .media-deck {
   flex-shrink: 0;
+}
+
+.media-deck-placeholder {
+  display: flex;
+  min-height: 86px;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 5px;
+  border-bottom: 1px solid var(--app-border);
+  background: var(--app-surface);
+  color: var(--app-muted);
+}
+
+.media-deck-placeholder strong {
+  color: var(--app-text);
+  font-size: 13px;
+}
+
+.media-deck-placeholder span {
+  font-size: 12px;
 }
 
 .main-layout {

@@ -1,11 +1,22 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { config as loadEnv } from 'dotenv'
 import { randomUUID } from 'node:crypto'
 import { ProjectStorage } from './projectStorage'
+import { AsrBackend, AsrBackendError } from './asrBackend'
 
-type ApiKeyRecord = { id: string; name: string; key: string }
+type ApiKeyProvider = 'volcengine-asr' | 'generic'
+type ApiKeyRecord = { id: string; name: string; key: string; provider: ApiKeyProvider; model?: string }
+type StartupStatus = {
+  phase: 'starting' | 'migrating' | 'ready'
+  current: number
+  total: number
+  message: string
+}
+
+const VOLC_ASR_MODEL = 'volc.seedasr.auc'
+const VOLCENGINE_API_KEY_URL = 'https://console.volcengine.com/speech/new/setting/apikeys?projectName=default'
 
 const DEV_STORAGE_ROOT = resolve(process.cwd(), 'storage')
 protocol.registerSchemesAsPrivileged([
@@ -20,28 +31,111 @@ function ensureDirectory(path: string) {
 
 function readSettings() {
   ensureDirectory(configRoot())
-  loadEnv({ path: configPath(), override: true })
+  loadEnv({ path: configPath(), override: true, quiet: true })
   const storageRoot = process.env.ANNOTATION_TOOL_STORAGE_ROOT || configRoot()
   ensureDirectory(join(storageRoot, 'projects'))
   return { storageRoot }
 }
 
-function writeSettings(values: Record<string, string>) {
+function writeSettings(values: Record<string, string | undefined>) {
   ensureDirectory(configRoot())
   const current = existsSync(configPath()) ? readFileSync(configPath(), 'utf8').split(/\r?\n/) : []
   const next = current.filter(line => !Object.keys(values).some(key => line.startsWith(`${key}=`)))
-  for (const [key, value] of Object.entries(values)) next.push(`${key}=${JSON.stringify(value)}`)
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined) next.push(`${key}=${JSON.stringify(value)}`)
+  }
   writeFileSync(configPath(), `${next.filter(Boolean).join('\n')}\n`, 'utf8')
-  loadEnv({ path: configPath(), override: true })
+  loadEnv({ path: configPath(), override: true, quiet: true })
 }
 
 const projectStorage = new ProjectStorage(() => readSettings().storageRoot)
+const asrBackend = new AsrBackend()
+let mainWindow: BrowserWindow | null = null
+let splashWindow: BrowserWindow | null = null
+let startupStatus: StartupStatus = {
+  phase: 'starting',
+  current: 0,
+  total: 0,
+  message: '正在准备本地工作区…',
+}
+
+function updateStartupStatus(next: StartupStatus) {
+  startupStatus = next
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('startup:status', startupStatus)
+  if (splashWindow && !splashWindow.isDestroyed()) splashWindow.webContents.send('startup:status', startupStatus)
+}
+
+function revealMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  mainWindow.show()
+  mainWindow.focus()
+  if (splashWindow && !splashWindow.isDestroyed()) splashWindow.close()
+  splashWindow = null
+}
+
+function normalizeProvider(provider: unknown): ApiKeyProvider {
+  return provider === 'volcengine-asr' ? 'volcengine-asr' : 'generic'
+}
+
+function readApiKeys() {
+  readSettings()
+  try {
+    const encoded = process.env.ANNOTATION_TOOL_API_KEYS_BASE64
+    const legacy = process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]'
+    // Older versions stored JSON inside a quoted .env value. dotenv preserves
+    // its escaped quotes, so accept that legacy representation while migrating.
+    const raw = encoded
+      ? Buffer.from(encoded, 'base64').toString('utf8')
+      : legacy.replace(/\\"/g, '"')
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.flatMap((value): ApiKeyRecord[] => {
+      if (!value || typeof value !== 'object') return []
+      const item = value as Partial<ApiKeyRecord>
+      if (typeof item.id !== 'string' || typeof item.name !== 'string' || typeof item.key !== 'string') return []
+      const provider = normalizeProvider(item.provider)
+      return [{
+        id: item.id,
+        name: item.name,
+        key: item.key,
+        provider,
+        model: provider === 'volcengine-asr' ? VOLC_ASR_MODEL : undefined,
+      }]
+    })
+  } catch {
+    return []
+  }
+}
+
+function writeApiKeys(keys: ApiKeyRecord[]) {
+  writeSettings({
+    ANNOTATION_TOOL_API_KEYS_BASE64: Buffer.from(JSON.stringify(keys), 'utf8').toString('base64'),
+    ANNOTATION_TOOL_API_KEYS_JSON: undefined,
+  })
+}
 
 function revealKey(record: ApiKeyRecord) {
-  return { id: record.id, name: record.name, maskedKey: record.key.length > 8 ? `${record.key.slice(0, 4)}${'•'.repeat(8)}${record.key.slice(-4)}` : '••••••••', active: process.env.ANNOTATION_TOOL_ACTIVE_KEY_ID === record.id }
+  return {
+    id: record.id,
+    name: record.name,
+    provider: record.provider,
+    model: record.model,
+    maskedKey: record.key.length > 8 ? `${record.key.slice(0, 4)}${'•'.repeat(8)}${record.key.slice(-4)}` : '••••••••',
+    active: process.env.ANNOTATION_TOOL_ACTIVE_KEY_ID === record.id,
+  }
+}
+
+function activeVolcAsrKey() {
+  const key = readApiKeys().find(item => item.id === process.env.ANNOTATION_TOOL_ACTIVE_KEY_ID)
+  if (!key) throw new AsrBackendError('ASR_KEY_NOT_CONFIGURED', '请先在个人中心添加并启用火山引擎 ASR API Key')
+  if (key.provider !== 'volcengine-asr') throw new AsrBackendError('ASR_KEY_PROVIDER_MISMATCH', '当前启用的 API Key 不是火山引擎 ASR 类型')
+  return key.key
 }
 
 function registerIpc() {
+  ipcMain.handle('startup:get-status', () => startupStatus)
+  ipcMain.handle('startup:ui-ready', () => revealMainWindow())
+  ipcMain.handle('keys:open-volcengine-console', () => shell.openExternal(VOLCENGINE_API_KEY_URL))
   ipcMain.handle('settings:get-storage', () => readSettings().storageRoot)
   ipcMain.handle('settings:pick-storage', async () => {
     const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
@@ -61,32 +155,61 @@ function registerIpc() {
   })
   ipcMain.handle('projects:stage-file', (_event, kind: 'json' | 'audio', sourcePath: string, pendingId?: string) => projectStorage.stageFile(kind, sourcePath, pendingId))
   ipcMain.handle('projects:open', (_event, id: string) => projectStorage.open(id))
-  ipcMain.handle('projects:save-json', (_event, id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => projectStorage.saveJson(id, type, turns))
-  ipcMain.handle('projects:download-url', (_event, audioUrl: string) => projectStorage.downloadFromUrl(audioUrl))
-  ipcMain.handle('keys:list', () => {
-    readSettings()
-    try { return (JSON.parse(process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]') as ApiKeyRecord[]).map(revealKey) } catch { return [] }
+  ipcMain.handle('projects:audio-peaks', async (_event, audioUrl: string) => {
+    const url = new URL(audioUrl)
+    if (url.protocol !== 'annotation-audio:' || url.hostname !== 'project') throw new Error('无效的项目音频地址')
+    const id = url.pathname.replace(/^\//, '')
+    const result = await projectStorage.audioPeaks(id)
+    return { success: true, ...result }
   })
-  ipcMain.handle('keys:add', (_event, name: string, key: string) => {
+  ipcMain.handle('projects:remove', (_event, id: string) => projectStorage.remove(id))
+  ipcMain.handle('projects:save-json', (_event, id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => projectStorage.saveJson(id, type, turns))
+  ipcMain.handle('projects:download-url', (_event, audioUrl: string) => projectStorage.downloadFromUrl(
+    audioUrl,
+    url => asrBackend.recognize(activeVolcAsrKey(), url),
+  ))
+  ipcMain.handle('keys:list', () => {
+    return readApiKeys().map(revealKey)
+  })
+  ipcMain.handle('keys:add', (_event, name: string, key: string, provider: ApiKeyProvider) => {
     const safeName = name.trim()
     if (!safeName || !key.trim() || /[\r\n]/.test(key)) throw new Error('请输入有效的名称和 API Key')
-    readSettings()
-    const keys = JSON.parse(process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]') as ApiKeyRecord[]
+    if (provider !== 'volcengine-asr' && provider !== 'generic') throw new Error('请选择有效的 API Key 厂商')
+    const keys = readApiKeys()
     if (keys.some(item => item.name === safeName)) throw new Error('API Key 名称不能重复')
-    keys.push({ id: randomUUID(), name: safeName, key: key.trim() })
-    writeSettings({ ANNOTATION_TOOL_API_KEYS_JSON: JSON.stringify(keys) })
+    keys.push({ id: randomUUID(), name: safeName, key: key.trim(), provider, model: provider === 'volcengine-asr' ? VOLC_ASR_MODEL : undefined })
+    writeApiKeys(keys)
+    return keys.map(revealKey)
+  })
+  ipcMain.handle('keys:update-provider', (_event, id: string, provider: ApiKeyProvider) => {
+    if (provider !== 'volcengine-asr' && provider !== 'generic') throw new Error('请选择有效的 API Key 厂商')
+    const keys = readApiKeys()
+    const key = keys.find(item => item.id === id)
+    if (!key) throw new Error('未找到该 API Key')
+    key.provider = provider
+    key.model = provider === 'volcengine-asr' ? VOLC_ASR_MODEL : undefined
+    writeApiKeys(keys)
     return keys.map(revealKey)
   })
   ipcMain.handle('keys:activate', (_event, id: string) => {
-    readSettings()
-    const keys = JSON.parse(process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]') as ApiKeyRecord[]
+    const keys = readApiKeys()
     if (!keys.some(item => item.id === id)) throw new Error('未找到该 API Key')
+    writeApiKeys(keys)
     writeSettings({ ANNOTATION_TOOL_ACTIVE_KEY_ID: id })
     return keys.map(revealKey)
   })
+  ipcMain.handle('keys:remove', (_event, id: string) => {
+    const keys = readApiKeys()
+    if (!keys.some(item => item.id === id)) throw new Error('未找到该 API Key')
+    const remaining = keys.filter(item => item.id !== id)
+    writeApiKeys(remaining)
+    if (process.env.ANNOTATION_TOOL_ACTIVE_KEY_ID === id) {
+      writeSettings({ ANNOTATION_TOOL_ACTIVE_KEY_ID: undefined })
+    }
+    return remaining.map(revealKey)
+  })
   ipcMain.handle('keys:reveal', (_event, id: string) => {
-    readSettings()
-    const keys = JSON.parse(process.env.ANNOTATION_TOOL_API_KEYS_JSON || '[]') as ApiKeyRecord[]
+    const keys = readApiKeys()
     const key = keys.find(item => item.id === id)
     if (!key) throw new Error('未找到该 API Key')
     return key.key
@@ -99,6 +222,8 @@ function createWindow() {
     height: 960,
     minWidth: 1100,
     minHeight: 720,
+    show: false,
+    backgroundColor: '#0a3447',
     webPreferences: {
       preload: join(__dirname, '../preload/index.mjs'),
       contextIsolation: true,
@@ -106,13 +231,47 @@ function createWindow() {
       sandbox: false,
     },
   })
+  mainWindow = window
+  window.on('closed', () => {
+    if (mainWindow === window) mainWindow = null
+  })
+  window.webContents.on('did-finish-load', () => window.webContents.send('startup:status', startupStatus))
   if (process.env.ELECTRON_RENDERER_URL) window.loadURL(process.env.ELECTRON_RENDERER_URL)
   else window.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+function createSplashWindow() {
+  const window = new BrowserWindow({
+    width: 1200,
+    height: 675,
+    minWidth: 800,
+    minHeight: 450,
+    frame: false,
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    show: false,
+    backgroundColor: '#0a3447',
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.mjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  })
+  splashWindow = window
+  window.on('closed', () => {
+    if (splashWindow === window) splashWindow = null
+  })
+  window.once('ready-to-show', () => window.show())
+  if (process.env.ELECTRON_RENDERER_URL) {
+    window.loadURL(new URL('startup.html', process.env.ELECTRON_RENDERER_URL).toString())
+  } else {
+    window.loadFile(join(__dirname, '../renderer/startup.html'))
+  }
+}
+
 app.whenReady().then(() => {
-  // Create the configured local workspace at startup so users can find it
-  // immediately during development, before they upload their first project.
   readSettings()
   protocol.registerFileProtocol('annotation-audio', (request, callback) => {
     try {
@@ -124,16 +283,34 @@ app.whenReady().then(() => {
     }
   })
   registerIpc()
+  createSplashWindow()
   createWindow()
   setImmediate(() => {
-    try {
-      const result = projectStorage.migrateLegacyPublicData(process.cwd())
-      if (result.importedProjects || result.importedPending) console.info('[storage] 旧数据迁移完成', result)
-    } catch (error) {
-      console.error('[storage] 旧数据迁移失败', error)
-    }
+    void (async () => {
+      updateStartupStatus({ phase: 'migrating', current: 0, total: 0, message: '正在检查共享音频库…' })
+      const migratedAudio = await projectStorage.migrateAudioLibrary(progress => {
+        updateStartupStatus({
+          phase: 'migrating',
+          current: progress.current,
+          total: progress.total,
+          message: progress.total ? `正在整理音频：${progress.projectName}` : '正在检查共享音频库…',
+        })
+      })
+      if (migratedAudio) console.info(`[storage] 已迁移 ${migratedAudio} 个项目到共享音频库`)
+      const recovered = projectStorage.recoverInterruptedProjects()
+      if (recovered) console.info(`[storage] 已将 ${recovered} 个中断任务标记为失败`)
+      updateStartupStatus({ phase: 'ready', current: 1, total: 1, message: '工作区已准备完成' })
+    })().catch(error => {
+      console.warn('[startup] 后台初始化失败：', error instanceof Error ? error.message : error)
+      updateStartupStatus({ phase: 'ready', current: 1, total: 1, message: '工作区已打开，部分后台整理稍后重试' })
+    })
   })
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length !== 0) return
+    createSplashWindow()
+    createWindow()
+  })
 })
 
+app.on('before-quit', () => asrBackend.stop())
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })

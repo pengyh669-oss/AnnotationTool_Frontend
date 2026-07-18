@@ -51,6 +51,9 @@ export interface AudioPeaksResult {
 }
 
 export async function fetchAudioPeaks(audioPath: string): Promise<AudioPeaksResult> {
+  if (audioPath.startsWith('annotation-audio://') && window.annotationDesktop?.getProjectAudioPeaks) {
+    return window.annotationDesktop.getProjectAudioPeaks(audioPath)
+  }
   const response = await axios.get<AudioPeaksResult>('/api/audio/peaks', {
     params: {
       path: audioPath,

@@ -1,6 +1,12 @@
 :root {
-  color: #1d2430;
-  background: #f4ede2;
+  color: #1f1f1f;
+  background: #f3f3f3;
+  --app-background: #f3f3f3;
+  --app-surface: #ffffff;
+  --app-text: #1f1f1f;
+  --app-muted: #667085;
+  --app-border: #d9d9d9;
+  --app-font-size: 15px;
   font-family:
     Geist, "SF Pro Display", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
   font-synthesis: none;
@@ -17,7 +23,9 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  background: #f4ede2;
+  background: var(--app-background);
+  color: var(--app-text);
+  font-size: var(--app-font-size);
 }
 
 button,
@@ -45,4 +53,39 @@ textarea::placeholder {
 
 #app {
   min-height: 100vh;
+}
+
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --app-background: #202020;
+  --app-surface: #2b2b2b;
+  --app-text: #f4f4f4;
+  --app-muted: #b8b8b8;
+  --app-border: #454545;
+}
+
+html[data-theme='light'] {
+  color-scheme: light;
+}
+
+html[data-theme='dark'] #app :is(
+  .app-bar,
+  .side-control-panel,
+  .waveform-card,
+  .time-group,
+  .history-panel,
+  .shortcut-panel,
+  .upload-panel,
+  .warnings-panel,
+  .corpus-panel,
+  .file-uploader
+) {
+  border-color: var(--app-border) !important;
+  background: var(--app-surface) !important;
+  color: var(--app-text) !important;
+}
+
+html[data-theme='dark'] #app :is(.time-group-header, .history-item, .annotation-line, .warning-item) {
+  background: #353535 !important;
+  color: var(--app-text) !important;
 }

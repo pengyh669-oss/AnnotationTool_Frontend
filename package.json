@@ -6,9 +6,12 @@
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
+    "backend:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-backend.ps1",
+    "backend:test": "powershell -NoProfile -Command \"& .\\.venv\\Scripts\\python.exe -m pytest backend/asr/tests\"",
+    "backend:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-backend.ps1",
     "build": "vue-tsc --noEmit && electron-vite build",
     "preview": "electron-vite preview",
-    "package": "npm run build && electron-builder --win nsis"
+    "package": "npm run backend:build && npm run build && electron-builder --win nsis"
   },
   "dependencies": {
     "axios": "^1.13.2",
@@ -30,5 +33,21 @@
     "typescript": "~5.9.3",
     "vite": "^7.2.4",
     "vue-tsc": "^3.1.5"
+  },
+  "build": {
+    "asar": true,
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "backend/dist/annotation-asr-backend.exe",
+        "to": "backend/annotation-asr-backend.exe"
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    }
   }
 }

@@ -202,10 +202,18 @@ watch(
 )
 
 function buildRawTextFromRows() {
-  return draftRows.value
+  return buildRawText(draftRows.value, leadingAnnotations.value, trailingAnnotations.value)
+}
+
+function buildRawText(
+  rows: InlineTextToken[][],
+  leadingValues: string[],
+  trailingValues: string[],
+) {
+  return rows
     .map((row, rowIndex) => {
-      const leading = leadingAnnotations.value[rowIndex]?.trim() ?? ''
-      const trailing = trailingAnnotations.value[rowIndex]?.trim() ?? ''
+      const leading = leadingValues[rowIndex]?.trim() ?? ''
+      const trailing = trailingValues[rowIndex]?.trim() ?? ''
       return [
         leading,
         ...row.map(token => (token.kind === 'annotation' ? token.text.trim() : token.text)),
@@ -227,40 +235,6 @@ function getAnnotationClass(text: string) {
   return type ? `tag-${type}` : ''
 }
 
-function splitTextByAnnotationSymbols(text: string): InlineTextToken[] {
-  const tokens: InlineTextToken[] = []
-
-  function pushText(value: string) {
-    if (!value) return
-    const previous = tokens[tokens.length - 1]
-    if (previous?.kind === 'text') {
-      previous.text += value
-      return
-    }
-    tokens.push({ text: value, kind: 'text' })
-  }
-
-  let index = 0
-  while (index < text.length) {
-    const matched = matchAnnotationAtStart(text.slice(index))
-    if (matched) {
-      tokens.push({
-        text: matched.symbol,
-        kind: 'annotation',
-        tagType: matched.tagType,
-      })
-      corpusStore.recordAnnotationSymbol(matched.symbol, matched.tagType)
-      index += matched.symbol.length
-      continue
-    }
-
-    pushText(text[index])
-    index += 1
-  }
-
-  return tokens.length ? tokens : [{ text: '', kind: 'text' }]
-}
-
 function tokenWidth(text: string, min = 2) {
   return `${Math.max(min, Array.from(text || '').length + 1)}em`
 }
@@ -278,31 +252,6 @@ function setActiveField(
     slot,
     cursor: input.selectionStart ?? input.value.length,
   }
-}
-
-function focusTextToken(rowIndex: number, tokenIndex: number) {
-  requestAnimationFrame(() => {
-    const input = document.querySelector<HTMLInputElement>(
-      `[data-turn-id="${props.turn.id}"] [data-row="${rowIndex}"] [data-token="${tokenIndex}"]`,
-    )
-    input?.focus()
-  })
-}
-
-function normalizeTextToken(rowIndex: number, tokenIndex: number) {
-  const row = draftRows.value[rowIndex]
-  const token = row?.[tokenIndex]
-  if (!row || !token || token.kind !== 'text') return false
-
-  const nextTokens = splitTextByAnnotationSymbols(token.text)
-  if (nextTokens.length === 1 && nextTokens[0].kind === 'text') return false
-
-  row.splice(tokenIndex, 1, ...nextTokens)
-  const nextTextIndex = row.findIndex((item, index) => index > tokenIndex && item.kind === 'text')
-  if (nextTextIndex !== -1) {
-    focusTextToken(rowIndex, nextTextIndex)
-  }
-  return true
 }
 
 function handleTextTokenInput(event: Event, rowIndex: number, tokenIndex: number) {
@@ -438,31 +387,46 @@ function handleTextTokenKeydown(event: KeyboardEvent, rowIndex: number, tokenInd
   const token = row[tokenIndex]
   if (!token || token.kind !== 'text') return
 
-  if (normalizeTextToken(rowIndex, tokenIndex)) return
-  if (token.text.length > 0) return
-
   const cursor = input.selectionStart ?? token.text.length
   const before = token.text.slice(0, cursor)
   const after = token.text.slice(cursor)
-  const nextRow = [
-    { ...token, text: after },
-    ...row.slice(tokenIndex + 1).map(item => ({ ...item })),
+  const originalRows = cloneRows(draftRows.value.slice(0, rowIndex))
+  const originalLeading = leadingAnnotations.value.slice(0, rowIndex)
+  const originalTrailing = trailingAnnotations.value.slice(0, rowIndex)
+  const parallelRows = [
+    [
+      { ...token, text: after },
+      ...row.slice(tokenIndex + 1).map(item => ({ ...item })),
+    ],
+    ...cloneRows(draftRows.value.slice(rowIndex + 1)),
+  ]
+  const parallelLeading = ['', ...leadingAnnotations.value.slice(rowIndex + 1)]
+  const parallelTrailing = [
+    trailingAnnotations.value[rowIndex] ?? '',
+    ...trailingAnnotations.value.slice(rowIndex + 1),
   ]
 
-  draftRows.value.splice(rowIndex, 1,
-    [...row.slice(0, tokenIndex), { ...token, text: before }],
-    nextRow,
-  )
-  leadingAnnotations.value.splice(rowIndex + 1, 0, '')
-  trailingAnnotations.value.splice(rowIndex + 1, 0, trailingAnnotations.value[rowIndex] ?? '')
-  trailingAnnotations.value[rowIndex] = ''
+  originalRows.push([
+    ...row.slice(0, tokenIndex).map(item => ({ ...item })),
+    { ...token, text: before },
+  ])
+  originalLeading.push(leadingAnnotations.value[rowIndex] ?? '')
+  originalTrailing.push('')
 
-  requestAnimationFrame(() => {
-    const nextInput = document.querySelector<HTMLInputElement>(
-      `[data-turn-id="${props.turn.id}"] [data-row="${rowIndex + 1}"] .text-input-token`,
-    )
-    nextInput?.focus()
-  })
+  const originalRawText = buildRawText(originalRows, originalLeading, originalTrailing)
+  const parallelRawText = buildRawText(parallelRows, parallelLeading, parallelTrailing)
+  if (!parallelRawText) return
+
+  const speaker = draftSpeaker.value.trim() || props.turn.resolvedSpeaker || props.turn.speaker || null
+  const parallelId = corpusStore.splitTurnIntoParallel(
+    props.turn.id,
+    originalRawText,
+    parallelRawText,
+    speaker,
+  )
+  if (parallelId) {
+    corpusStore.setEditingTurn(parallelId)
+  }
 }
 
 function handleLineClick() {

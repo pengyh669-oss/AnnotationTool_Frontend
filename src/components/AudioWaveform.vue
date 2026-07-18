@@ -411,13 +411,15 @@ async function loadAudioSource(audioUrl: string) {
       await wavesurfer.load(audioUrl, peakResult.peaks, peakResult.duration)
       return
     }
-  } catch {
+  } catch (error) {
+    console.warn('[audio] 波形数据加载失败，尝试直接加载音频：', error)
     // Fall back to WaveSurfer's regular loading path for non-WAV files or peak failures.
   }
 
   if (loadToken !== audioLoadToken || !wavesurfer) return
 
-  void wavesurfer.load(audioUrl).catch(() => {
+  void wavesurfer.load(audioUrl).catch((error) => {
+    console.error('[audio] 音频加载失败：', error)
     if (loadToken !== audioLoadToken) return
     audioReady.value = false
     audioError.value = props.audioName ? `音频加载失败：${props.audioName}` : '音频加载失败，请重新上传'
@@ -578,7 +580,8 @@ onMounted(() => {
     createRegions()
   })
 
-  wavesurfer.on('error', () => {
+  wavesurfer.on('error', error => {
+    console.error('[audio] WaveSurfer 错误：', error)
     audioReady.value = false
     audioError.value = props.audioName ? `音频加载失败：${props.audioName}` : '音频加载失败，请重新上传'
   })
