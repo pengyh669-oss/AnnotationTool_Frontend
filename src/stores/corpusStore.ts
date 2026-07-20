@@ -1,10 +1,74 @@
 import { defineStore } from 'pinia'
-import type { CorpusStatus, ParsedCorpusTurn, RawCorpusInput } from '@/types/corpus'
+import type {
+  CorpusSidecar,
+  CorpusStatus,
+  ParsedCorpusTurn,
+  PersistedTurnMeta,
+  RawCorpusInput,
+  UndoOperationType,
+} from '@/types/corpus'
 import type { AnnotationSymbolOption } from '@/parsers/annotationSymbols'
 import { normalizeCorpus } from '@/parsers/corpusNormalizer'
 import { getAnnotationType } from '@/parsers/annotationSymbols'
 import { parseLinguisticText } from '@/parsers/linguisticParser'
 import { collectCorpusWarnings } from '@/parsers/corpusValidator'
+
+interface PositionedTurn {
+  index: number
+  turn: ParsedCorpusTurn
+}
+
+interface UndoEntry {
+  id: number
+  kind: UndoOperationType
+  turnId: string
+  before: PositionedTurn[]
+  afterIds: string[]
+  beforeDirtyIds: string[]
+  beforeLastModifiedTurnId: string | null
+}
+
+export interface TurnEditStep {
+  kind: 'body-text' | 'annotation' | 'speaker'
+  beforeRawText: string
+  beforeSpeaker: string | null
+  afterRawText: string
+  afterSpeaker: string | null
+}
+
+function cloneTurn(turn: ParsedCorpusTurn): ParsedCorpusTurn {
+  return {
+    ...turn,
+    tags: turn.tags.map(tag => ({ ...tag })),
+    warnings: turn.warnings.map(warning => ({ ...warning })),
+  }
+}
+
+function editedTurn(
+  turn: ParsedCorpusTurn,
+  rawText: string,
+  speaker: string | null,
+): ParsedCorpusTurn {
+  const parsed = parseLinguisticText(rawText, turn.line)
+  return {
+    ...cloneTurn(turn),
+    speaker,
+    resolvedSpeaker: speaker,
+    rawText,
+    cleanText: parsed.cleanText,
+    tags: parsed.tags,
+    warnings: parsed.warnings,
+    status: parsed.warnings.length > 0 ? 'problem' : turn.status,
+  }
+}
+
+function sameTurnContent(
+  turn: ParsedCorpusTurn,
+  rawText: string,
+  speaker: string | null,
+) {
+  return turn.rawText === rawText && turn.resolvedSpeaker === speaker
+}
 
 export const useCorpusStore = defineStore('corpus', {
   state: () => ({
@@ -19,6 +83,10 @@ export const useCorpusStore = defineStore('corpus', {
     recentAnnotationSymbols: [] as AnnotationSymbolOption[],
     pendingAnnotationSymbol: null as ({ symbol: string; requestId: number } | null),
     annotationInsertRequestId: 0,
+    undoStack: [] as UndoEntry[],
+    undoSequence: 0,
+    undoRequestId: 0,
+    editingHasLocalHistory: false,
   }),
 
   getters: {
@@ -29,19 +97,107 @@ export const useCorpusStore = defineStore('corpus', {
     allWarnings(state) {
       return collectCorpusWarnings(state.turns)
     },
+
+    canUndo(state) {
+      return state.undoStack.length > 0
+    },
+
+    pendingChangeCount(state) {
+      const ids = new Set(state.dirtyIds)
+      for (const entry of state.undoStack) {
+        if (entry.kind === 'delete-block') ids.add(entry.turnId)
+      }
+      return ids.size
+    },
+
+    lastUndoEntry(state) {
+      return state.undoStack.at(-1) ?? null
+    },
+
+    turnRevisionState: state => (turnId: string) => {
+      const turn = state.turns.find(item => item.id === turnId)
+      if (!turn) return 'clean' as const
+      if (state.dirtyIds.includes(turnId)) return 'pending' as const
+      return turn.committedModified ? 'committed' as const : 'clean' as const
+    },
   },
 
   actions: {
-    loadCorpus(rawInput: RawCorpusInput) {
-      this.turns = normalizeCorpus(rawInput, 'mock-corpus')
+    loadCorpus(rawInput: RawCorpusInput, sidecar?: CorpusSidecar | null) {
+      const normalized = normalizeCorpus(rawInput, 'mock-corpus')
+      const occupiedIds = new Set<string>()
+
+      this.turns = normalized.map((turn, index) => {
+        const meta = sidecar?.version === 1 ? sidecar.turns[index] : undefined
+        const stableId = meta?.stableId && !occupiedIds.has(meta.stableId)
+          ? meta.stableId
+          : turn.id
+        occupiedIds.add(stableId)
+        return {
+          ...turn,
+          id: stableId,
+          origin: meta?.origin === 'user-added' ? 'user-added' : 'source',
+          committedModified: Boolean(meta?.committedModified),
+        }
+      })
+
       this.problemIds = this.turns
         .filter(turn => turn.warnings.length > 0)
         .map(turn => turn.id)
       this.activeTurnId = null
       this.editingTurnId = null
       this.lastModifiedTurnId = null
-      this.dirtyIds = []
-      this.hasUnsavedChanges = false
+      this.dirtyIds = this.turns
+        .filter((_, index) => Boolean(sidecar?.turns[index]?.pending))
+        .map(turn => turn.id)
+      this.savingIds = []
+      this.undoStack = []
+      this.undoSequence = 0
+      this.editingHasLocalHistory = false
+      this.hasUnsavedChanges = this.dirtyIds.length > 0
+    },
+
+    buildSidecar(mode: 'draft' | 'commit'): CorpusSidecar {
+      const turns: PersistedTurnMeta[] = this.turns.map(turn => ({
+        stableId: turn.id,
+        origin: turn.origin,
+        committedModified: turn.committedModified || (mode === 'commit' && this.dirtyIds.includes(turn.id)),
+        pending: mode === 'draft' && this.dirtyIds.includes(turn.id),
+      }))
+      return { version: 1, turns }
+    },
+
+    refreshDerivedState() {
+      this.problemIds = this.turns
+        .filter(turn => turn.warnings.length > 0)
+        .map(turn => turn.id)
+      this.hasUnsavedChanges = this.dirtyIds.length > 0 || this.undoStack.length > 0
+    },
+
+    markDirty(turnId: string) {
+      if (!this.dirtyIds.includes(turnId)) this.dirtyIds.push(turnId)
+      this.lastModifiedTurnId = turnId
+    },
+
+    pushUndo(
+      kind: UndoOperationType,
+      turnId: string,
+      before: PositionedTurn[],
+      afterIds: string[],
+      beforeDirtyIds: string[],
+      beforeLastModifiedTurnId: string | null,
+    ) {
+      this.undoSequence += 1
+      this.undoStack.push({
+        id: this.undoSequence,
+        kind,
+        turnId,
+        before: before.map(item => ({ index: item.index, turn: cloneTurn(item.turn) })),
+        afterIds: [...afterIds],
+        beforeDirtyIds: [...beforeDirtyIds],
+        beforeLastModifiedTurnId,
+      })
+      this.refreshDerivedState()
     },
 
     setActiveTurnByTime(currentTime: number) {
@@ -62,12 +218,20 @@ export const useCorpusStore = defineStore('corpus', {
 
     setEditingTurn(turnId: string | null) {
       this.editingTurnId = turnId
+      if (!turnId) this.editingHasLocalHistory = false
+    },
+
+    setEditingHasLocalHistory(value: boolean) {
+      this.editingHasLocalHistory = value
+    },
+
+    requestUndo() {
+      this.undoRequestId += 1
     },
 
     recordAnnotationSymbol(symbol: string, tagType = getAnnotationType(symbol)) {
       const trimmed = symbol.trim()
       if (!trimmed) return
-
       this.recentAnnotationSymbols = [
         { symbol: trimmed, tagType },
         ...this.recentAnnotationSymbols.filter(item => item.symbol !== trimmed),
@@ -77,101 +241,72 @@ export const useCorpusStore = defineStore('corpus', {
     requestAnnotationSymbolInsert(symbol: string) {
       const trimmed = symbol.trim()
       if (!trimmed) return
-
       this.recordAnnotationSymbol(trimmed)
       this.annotationInsertRequestId += 1
-      this.pendingAnnotationSymbol = {
-        symbol: trimmed,
-        requestId: this.annotationInsertRequestId,
+      this.pendingAnnotationSymbol = { symbol: trimmed, requestId: this.annotationInsertRequestId }
+    },
+
+    applyTurnEditSteps(turnId: string, steps: TurnEditStep[]) {
+      for (const step of steps) {
+        const index = this.turns.findIndex(turn => turn.id === turnId)
+        if (index === -1) return false
+        const current = this.turns[index]
+        if (sameTurnContent(current, step.afterRawText, step.afterSpeaker)) continue
+
+        const beforeDirtyIds = [...this.dirtyIds]
+        const beforeLastModifiedTurnId = this.lastModifiedTurnId
+        this.turns.splice(index, 1, editedTurn(current, step.afterRawText, step.afterSpeaker))
+        this.markDirty(turnId)
+        this.pushUndo(
+          step.kind,
+          turnId,
+          [{ index, turn: current }],
+          [turnId],
+          beforeDirtyIds,
+          beforeLastModifiedTurnId,
+        )
       }
+      return true
     },
 
     updateRawText(turnId: string, rawText: string) {
       const turn = this.turns.find(item => item.id === turnId)
-      if (!turn) return
-
-      const parsed = parseLinguisticText(rawText, turn.line)
-
-      turn.rawText = rawText
-      turn.cleanText = parsed.cleanText
-      turn.tags = parsed.tags
-      turn.warnings = parsed.warnings
-      turn.status = parsed.warnings.length > 0 ? 'problem' : turn.status
-
-      if (!this.dirtyIds.includes(turnId)) {
-        this.dirtyIds.push(turnId)
-      }
-
-      this.problemIds = this.turns
-        .filter(item => item.warnings.length > 0)
-        .map(item => item.id)
-      this.hasUnsavedChanges = true
-      this.lastModifiedTurnId = turnId
+      if (!turn || turn.rawText === rawText) return
+      this.applyTurnEditSteps(turnId, [{
+        kind: 'body-text',
+        beforeRawText: turn.rawText,
+        beforeSpeaker: turn.resolvedSpeaker,
+        afterRawText: rawText,
+        afterSpeaker: turn.resolvedSpeaker,
+      }])
     },
 
     replaceTurnWithLines(turnId: string, rawText: string, speaker: string | null) {
-      const index = this.turns.findIndex(item => item.id === turnId)
-      if (index === -1) return
-
-      const original = this.turns[index]
-      const lines = rawText.split(/\r?\n/)
-
-      if (lines.length === 1) {
-        this.updateRawText(turnId, lines[0])
-        this.updateSpeaker(turnId, speaker)
-        return
-      }
-
-      const occupiedIds = new Set(this.turns.map(turn => turn.id))
-      const nextTurns = lines.map((text, lineIndex) => {
-        const id = lineIndex === 0
-          ? original.id
-          : this.createSplitTurnId(original.id, lineIndex + 1, occupiedIds)
-        const parsed = parseLinguisticText(text, original.line + lineIndex / 1000)
-
-        occupiedIds.add(id)
-        return {
-          ...original,
-          id,
-          line: original.line + lineIndex / 1000,
-          contentIndex: original.contentIndex === null
-            ? lineIndex
-            : original.contentIndex + lineIndex / 1000,
-          speaker,
-          resolvedSpeaker: speaker,
-          rawText: text,
-          cleanText: parsed.cleanText,
-          tags: parsed.tags,
-          warnings: parsed.warnings,
-          status: parsed.warnings.length > 0 ? 'problem' : original.status,
-        }
-      })
-
-      this.turns.splice(index, 1, ...nextTurns)
-      for (const turn of nextTurns) {
-        if (!this.dirtyIds.includes(turn.id)) this.dirtyIds.push(turn.id)
-      }
-      this.problemIds = this.turns
-        .filter(item => item.warnings.length > 0)
-        .map(item => item.id)
-      this.hasUnsavedChanges = true
-      this.lastModifiedTurnId = nextTurns.at(-1)?.id ?? turnId
+      const turn = this.turns.find(item => item.id === turnId)
+      if (!turn || sameTurnContent(turn, rawText, speaker)) return
+      this.applyTurnEditSteps(turnId, [{
+        kind: turn.rawText === rawText ? 'speaker' : 'annotation',
+        beforeRawText: turn.rawText,
+        beforeSpeaker: turn.resolvedSpeaker,
+        afterRawText: rawText,
+        afterSpeaker: speaker,
+      }])
     },
 
     insertParallelTurn(turnId: string, position: 'before' | 'after') {
       const index = this.turns.findIndex(item => item.id === turnId)
       if (index === -1) return null
 
+      const beforeDirtyIds = [...this.dirtyIds]
+      const beforeLastModifiedTurnId = this.lastModifiedTurnId
       const original = this.turns[index]
       const id = this.createParallelTurnId(original.id)
       const line = this.createParallelLine(original.line)
       const parallelTurn: ParsedCorpusTurn = {
-        ...original,
+        ...cloneTurn(original),
         id,
         line,
-        contentIndex: original.contentIndex === null
-          ? null
-          : original.contentIndex + (line - original.line),
+        contentIndex: original.contentIndex === null ? null : original.contentIndex + (line - original.line),
         speaker: null,
         resolvedSpeaker: null,
         rawText: '',
@@ -179,12 +314,14 @@ export const useCorpusStore = defineStore('corpus', {
         tags: [],
         warnings: [],
         status: 'unchecked',
+        origin: 'user-added',
+        committedModified: false,
       }
 
-      this.turns.splice(position === 'before' ? index : index + 1, 0, parallelTurn)
-      this.dirtyIds.push(id)
-      this.hasUnsavedChanges = true
-      this.lastModifiedTurnId = id
+      const insertIndex = position === 'before' ? index : index + 1
+      this.turns.splice(insertIndex, 0, parallelTurn)
+      this.markDirty(id)
+      this.pushUndo('insert-block', id, [], [id], beforeDirtyIds, beforeLastModifiedTurnId)
       return id
     },
 
@@ -193,74 +330,111 @@ export const useCorpusStore = defineStore('corpus', {
       originalRawText: string,
       parallelRawText: string,
       speaker: string | null,
+      _undoRawText?: string,
     ) {
       const index = this.turns.findIndex(item => item.id === turnId)
       if (index === -1 || !parallelRawText) return null
 
-      const original = this.turns[index]
-      const originalParsed = parseLinguisticText(originalRawText, original.line)
+      const beforeDirtyIds = [...this.dirtyIds]
+      const beforeLastModifiedTurnId = this.lastModifiedTurnId
+      const original = cloneTurn(this.turns[index])
+      const nextOriginal = editedTurn(original, originalRawText, speaker)
       const id = this.createParallelTurnId(original.id)
       const line = this.createParallelLine(original.line)
       const parallelParsed = parseLinguisticText(parallelRawText, line)
-
-      original.speaker = speaker
-      original.resolvedSpeaker = speaker
-      original.rawText = originalRawText
-      original.cleanText = originalParsed.cleanText
-      original.tags = originalParsed.tags
-      original.warnings = originalParsed.warnings
-      original.status = originalParsed.warnings.length > 0 ? 'problem' : original.status
-
       const parallelTurn: ParsedCorpusTurn = {
-        ...original,
+        ...cloneTurn(nextOriginal),
         id,
         line,
-        contentIndex: original.contentIndex === null
-          ? null
-          : original.contentIndex + (line - original.line),
+        contentIndex: original.contentIndex === null ? null : original.contentIndex + (line - original.line),
         rawText: parallelRawText,
         cleanText: parallelParsed.cleanText,
         tags: parallelParsed.tags,
         warnings: parallelParsed.warnings,
         status: parallelParsed.warnings.length > 0 ? 'problem' : 'unchecked',
+        origin: 'user-added',
+        committedModified: false,
       }
 
-      this.turns.splice(index + 1, 0, parallelTurn)
-      for (const id of [original.id, parallelTurn.id]) {
-        if (!this.dirtyIds.includes(id)) this.dirtyIds.push(id)
-      }
-      this.problemIds = this.turns
-        .filter(item => item.warnings.length > 0)
-        .map(item => item.id)
-      this.hasUnsavedChanges = true
-      this.lastModifiedTurnId = parallelTurn.id
+      this.turns.splice(index, 1, nextOriginal, parallelTurn)
+      this.markDirty(nextOriginal.id)
+      this.markDirty(parallelTurn.id)
+      this.pushUndo(
+        'split-block',
+        parallelTurn.id,
+        [{ index, turn: original }],
+        [nextOriginal.id, parallelTurn.id],
+        beforeDirtyIds,
+        beforeLastModifiedTurnId,
+      )
       return parallelTurn.id
     },
 
-    discardTurn(turnId: string) {
+    deleteUserTurn(turnId: string) {
       const index = this.turns.findIndex(item => item.id === turnId)
-      if (index === -1) return
+      if (index === -1 || this.turns[index].origin !== 'user-added') return false
 
+      const beforeDirtyIds = [...this.dirtyIds]
+      const beforeLastModifiedTurnId = this.lastModifiedTurnId
+      const deleted = cloneTurn(this.turns[index])
       this.turns.splice(index, 1)
       this.dirtyIds = this.dirtyIds.filter(id => id !== turnId)
-      this.problemIds = this.problemIds.filter(id => id !== turnId)
       this.savingIds = this.savingIds.filter(id => id !== turnId)
       if (this.editingTurnId === turnId) this.editingTurnId = null
-      if (this.activeTurnId === turnId) this.activeTurnId = null
-      this.hasUnsavedChanges = this.dirtyIds.length > 0
-      if (this.lastModifiedTurnId === turnId) this.lastModifiedTurnId = null
+      if (this.activeTurnId === turnId) this.activeTurnId = this.turns[index]?.id ?? this.turns[index - 1]?.id ?? null
+      this.lastModifiedTurnId = this.activeTurnId
+      this.pushUndo(
+        'delete-block',
+        turnId,
+        [{ index, turn: deleted }],
+        [],
+        beforeDirtyIds,
+        beforeLastModifiedTurnId,
+      )
+      return true
+    },
+
+    discardTurn(turnId: string) {
+      return this.deleteUserTurn(turnId)
+    },
+
+    canUndoTop(kind?: UndoOperationType, turnId?: string) {
+      const entry = this.undoStack.at(-1)
+      if (!entry) return false
+      if (kind && entry.kind !== kind) return false
+      if (turnId && entry.turnId !== turnId) return false
+      return true
+    },
+
+    undoLast(kind?: UndoOperationType, turnId?: string) {
+      if (!this.canUndoTop(kind, turnId)) return false
+      const entry = this.undoStack.pop()
+      if (!entry) return false
+
+      const removedIds = new Set(entry.afterIds)
+      this.turns = this.turns.filter(turn => !removedIds.has(turn.id))
+      for (const item of [...entry.before].sort((a, b) => a.index - b.index)) {
+        const safeIndex = Math.max(0, Math.min(item.index, this.turns.length))
+        this.turns.splice(safeIndex, 0, cloneTurn(item.turn))
+      }
+
+      this.dirtyIds = [...entry.beforeDirtyIds]
+      this.lastModifiedTurnId = entry.beforeLastModifiedTurnId
+      const restoredId = entry.before[0]?.turn.id ?? null
+      if (this.editingTurnId && removedIds.has(this.editingTurnId)) this.editingTurnId = restoredId
+      if (this.activeTurnId && removedIds.has(this.activeTurnId)) this.activeTurnId = restoredId
+      this.refreshDerivedState()
+      return true
     },
 
     createParallelTurnId(baseId: string) {
       let sequence = 1
       let candidate = `${baseId}-parallel-${sequence}`
       const occupiedIds = new Set(this.turns.map(turn => turn.id))
-
       while (occupiedIds.has(candidate)) {
         sequence += 1
         candidate = `${baseId}-parallel-${sequence}`
       }
-
       return candidate
     },
 
@@ -268,57 +442,46 @@ export const useCorpusStore = defineStore('corpus', {
       const occupiedLines = new Set(this.turns.map(turn => turn.line))
       let sequence = 1
       let candidate = Number((baseLine + sequence / 1_000_000).toFixed(6))
-
       while (occupiedLines.has(candidate)) {
         sequence += 1
         candidate = Number((baseLine + sequence / 1_000_000).toFixed(6))
-      }
-
-      return candidate
-    },
-
-    createSplitTurnId(baseId: string, part: number, occupiedIds: Set<string>) {
-      let candidate = `${baseId}-part-${part}`
-      let suffix = 2
-      while (occupiedIds.has(candidate)) {
-        candidate = `${baseId}-part-${part}-${suffix}`
-        suffix += 1
       }
       return candidate
     },
 
     updateSpeaker(turnId: string, speaker: string | null) {
       const turn = this.turns.find(item => item.id === turnId)
-      if (!turn) return
-
-      turn.speaker = speaker
-      turn.resolvedSpeaker = speaker
-
-      if (!this.dirtyIds.includes(turnId)) {
-        this.dirtyIds.push(turnId)
-      }
-
-      this.hasUnsavedChanges = true
-      this.lastModifiedTurnId = turnId
+      if (!turn || turn.resolvedSpeaker === speaker) return
+      this.applyTurnEditSteps(turnId, [{
+        kind: 'speaker',
+        beforeRawText: turn.rawText,
+        beforeSpeaker: turn.resolvedSpeaker,
+        afterRawText: turn.rawText,
+        afterSpeaker: speaker,
+      }])
     },
 
     setTurnStatus(turnId: string, status: CorpusStatus) {
       const turn = this.turns.find(item => item.id === turnId)
-      if (!turn) return
-
+      if (!turn || turn.status === status) return
       turn.status = status
+      this.markDirty(turnId)
+      this.refreshDerivedState()
+    },
 
-      if (!this.dirtyIds.includes(turnId)) {
-        this.dirtyIds.push(turnId)
+    markChangesCommitted() {
+      const dirty = new Set(this.dirtyIds)
+      for (const turn of this.turns) {
+        if (dirty.has(turn.id)) turn.committedModified = true
       }
-
-      this.hasUnsavedChanges = true
-      this.lastModifiedTurnId = turnId
+      this.dirtyIds = []
+      this.undoStack = []
+      this.editingHasLocalHistory = false
+      this.hasUnsavedChanges = false
     },
 
     markChangesExported() {
-      this.dirtyIds = []
-      this.hasUnsavedChanges = false
+      this.markChangesCommitted()
     },
   },
 })

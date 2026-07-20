@@ -15,6 +15,11 @@ contextBridge.exposeInMainWorld('annotationDesktop', {
   stageProjectFile: (kind: 'json' | 'audio', sourcePath: string, pendingId?: string) => ipcRenderer.invoke('projects:stage-file', kind, sourcePath, pendingId),
   openProject: (id: string) => ipcRenderer.invoke('projects:open', id),
   getProjectAudioPeaks: (audioUrl: string) => ipcRenderer.invoke('projects:audio-peaks', audioUrl),
+  onProjectAudioPeaksUpdated: (callback: (payload: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload)
+    ipcRenderer.on('projects:audio-peaks-updated', listener)
+    return () => ipcRenderer.removeListener('projects:audio-peaks-updated', listener)
+  },
   removeProject: (id: string) => ipcRenderer.invoke('projects:remove', id),
   saveProjectJson: (id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => ipcRenderer.invoke('projects:save-json', id, type, turns),
   downloadAudioUrl: (audioUrl: string) => ipcRenderer.invoke('projects:download-url', audioUrl),

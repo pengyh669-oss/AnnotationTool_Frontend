@@ -1,6 +1,7 @@
 <!--  --><script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useCorpusStore } from '@/stores/corpusStore'
+import type { TurnEditStep } from '@/stores/corpusStore'
 import {
   matchAnnotationAtStart,
   getAnnotationType,
@@ -15,11 +16,13 @@ const props = defineProps<{
   editing: boolean
   annotationMode?: boolean
   compactTime?: boolean
+  mergedAnnotationTurns?: ParsedCorpusTurn[]
 }>()
 
 const emit = defineEmits<{
   jump: [turn: ParsedCorpusTurn]
   'hold-scroll': []
+  'edit-turn': [turn: ParsedCorpusTurn]
 }>()
 
 const corpusStore = useCorpusStore()
@@ -35,26 +38,9 @@ const activeField = ref<{
   cursor: number
 } | null>(null)
 const handledInsertRequestId = ref(0)
+const localHistory = ref<(TurnEditStep & { fieldKey: string; timestamp: number; inputType: string })[]>([])
 
 let copyTimer: number | undefined
-
-watch(
-  () => props.turn.rawText,
-  () => {
-    if (props.editing) {
-      resetDraftRows()
-    }
-  },
-)
-
-watch(
-  () => props.turn.resolvedSpeaker,
-  () => {
-    if (props.editing) {
-      resetDraftSpeaker()
-    }
-  },
-)
 
 const chars = computed(() => Array.from((props.turn.cleanText || '').replace(/\n/g, '')))
 const timeLabel = computed(() => props.turn.rawTime || formatTimepointCode(props.turn.line))
@@ -74,15 +60,26 @@ const recentAnnotationOptions = computed(() => {
   return uniqueAnnotationSymbols(corpusStore.recentAnnotationSymbols).slice(0, 6)
 })
 
-const canDiscardBlankParallelTurn = computed(() => {
-  return (
-    props.turn.id.includes('-parallel-') &&
-    props.turn.rawText.trim() === '' &&
-    !props.turn.speaker &&
-    !props.turn.resolvedSpeaker &&
-    props.turn.tags.length === 0
-  )
+const revisionState = computed(() => {
+  const turns = [props.turn, ...(props.mergedAnnotationTurns ?? [])]
+  if (
+    localHistory.value.length > 0
+    || turns.some(turn => corpusStore.turnRevisionState(turn.id) === 'pending')
+  ) return 'pending'
+  if (turns.some(turn => corpusStore.turnRevisionState(turn.id) === 'committed')) return 'committed'
+  return 'none'
 })
+const warningCount = computed(() => {
+  return [props.turn, ...(props.mergedAnnotationTurns ?? [])]
+    .reduce((count, turn) => count + turn.warnings.length, 0)
+})
+const hasProblem = computed(() => {
+  return [props.turn, ...(props.mergedAnnotationTurns ?? [])]
+    .some(turn => turn.status === 'problem')
+})
+const canDeleteTurn = computed(() => props.turn.origin === 'user-added')
+const isTopUndoTarget = computed(() => corpusStore.lastUndoEntry?.turnId === props.turn.id)
+const canUndoHere = computed(() => localHistory.value.length > 0 || isTopUndoTarget.value)
 
 function getTagStartingAtRawIndex(
   rawText: string,
@@ -160,6 +157,12 @@ function makeInlineRows(rawText: string, tags: LinguisticTag[]) {
 }
 
 const inlineRows = computed(() => makeInlineRows(props.turn.rawText || '', props.turn.tags))
+const mergedInlineRows = computed(() => {
+  return (props.mergedAnnotationTurns ?? []).map(turn => ({
+    turn,
+    rows: makeInlineRows(turn.rawText || '', turn.tags),
+  }))
+})
 
 function cloneRows(rows: InlineTextToken[][]): InlineTextToken[][] {
   return rows.map(row => row.map(token => ({ ...token })))
@@ -180,15 +183,62 @@ function resetDraftSpeaker() {
   draftSpeaker.value = props.turn.resolvedSpeaker ?? props.turn.speaker ?? ''
 }
 
+function syncLocalHistoryState() {
+  if (props.editing) corpusStore.setEditingHasLocalHistory(localHistory.value.length > 0)
+}
+
+function resetLocalHistory() {
+  localHistory.value = []
+  syncLocalHistoryState()
+}
+
+function currentDraftSnapshot() {
+  return {
+    rawText: buildRawTextFromRows(),
+    speaker: draftSpeaker.value.trim() || null,
+  }
+}
+
+function applyDraftSnapshot(rawText: string, speaker: string | null) {
+  draftRows.value = makeInlineRows(rawText, [])
+  for (const row of draftRows.value) {
+    if (row.length === 0) row.push({ text: '', kind: 'text' })
+  }
+  leadingAnnotations.value = draftRows.value.map(() => '')
+  trailingAnnotations.value = draftRows.value.map(() => '')
+  draftSpeaker.value = speaker ?? ''
+  activeField.value = null
+}
+
 watch(
   () => props.editing,
   editing => {
     if (editing) {
       resetDraftRows()
       resetDraftSpeaker()
+      resetLocalHistory()
+    } else {
+      localHistory.value = []
     }
   },
   { immediate: true },
+)
+
+watch(
+  () => [props.turn.rawText, props.turn.resolvedSpeaker] as const,
+  () => {
+    if (!props.editing || localHistory.value.length > 0) return
+    resetDraftRows()
+    resetDraftSpeaker()
+  },
+)
+
+watch(
+  () => corpusStore.undoRequestId,
+  () => {
+    if (!props.editing) return
+    if (!undoLocal()) corpusStore.undoLast()
+  },
 )
 
 watch(
@@ -254,8 +304,78 @@ function setActiveField(
   }
 }
 
+function recordLocalChange(
+  kind: TurnEditStep['kind'],
+  fieldKey: string,
+  event?: Event,
+) {
+  const after = currentDraftSnapshot()
+  const previous = localHistory.value.at(-1)
+  const before = previous
+    ? { rawText: previous.afterRawText, speaker: previous.afterSpeaker }
+    : { rawText: props.turn.rawText, speaker: props.turn.resolvedSpeaker ?? props.turn.speaker ?? null }
+  if (before.rawText === after.rawText && before.speaker === after.speaker) return
+
+  const inputType = event instanceof InputEvent ? event.inputType : ''
+  const timestamp = Date.now()
+  const canMergeTyping = kind === 'body-text'
+    && inputType === 'insertText'
+    && previous?.kind === 'body-text'
+    && previous.inputType === 'insertText'
+    && previous.fieldKey === fieldKey
+    && timestamp - previous.timestamp < 700
+
+  if (canMergeTyping && previous) {
+    previous.afterRawText = after.rawText
+    previous.afterSpeaker = after.speaker
+    previous.timestamp = timestamp
+  } else {
+    localHistory.value.push({
+      kind,
+      fieldKey,
+      timestamp,
+      inputType,
+      beforeRawText: before.rawText,
+      beforeSpeaker: before.speaker,
+      afterRawText: after.rawText,
+      afterSpeaker: after.speaker,
+    })
+  }
+  syncLocalHistoryState()
+}
+
+function undoLocal(kind?: TurnEditStep['kind']) {
+  const entry = localHistory.value.at(-1)
+  if (!entry || (kind && entry.kind !== kind)) return false
+  localHistory.value.pop()
+  applyDraftSnapshot(entry.beforeRawText, entry.beforeSpeaker)
+  syncLocalHistoryState()
+  return true
+}
+
+function flushLocalHistory() {
+  if (localHistory.value.length === 0) return
+  corpusStore.applyTurnEditSteps(
+    props.turn.id,
+    localHistory.value.map(({ kind, beforeRawText, beforeSpeaker, afterRawText, afterSpeaker }) => ({
+      kind,
+      beforeRawText,
+      beforeSpeaker,
+      afterRawText,
+      afterSpeaker,
+    })),
+  )
+  resetLocalHistory()
+}
+
+function undoHere() {
+  if (undoLocal()) return
+  if (isTopUndoTarget.value) corpusStore.undoLast()
+}
+
 function handleTextTokenInput(event: Event, rowIndex: number, tokenIndex: number) {
   setActiveField(event, rowIndex, tokenIndex, 'token')
+  recordLocalChange('body-text', `body-${rowIndex}-${tokenIndex}`, event)
 }
 
 function handleSlotInput(event: Event, rowIndex: number, slot: 'leading' | 'trailing') {
@@ -267,6 +387,16 @@ function handleSlotInput(event: Event, rowIndex: number, slot: 'leading' | 'trai
   if (matched) {
     corpusStore.recordAnnotationSymbol(matched.symbol, matched.tagType)
   }
+  recordLocalChange('annotation', `${slot}-${rowIndex}`, event)
+}
+
+function handleAnnotationTokenInput(event: Event, token: InlineTextToken, rowIndex: number, tokenIndex: number) {
+  updateAnnotationType(token)
+  recordLocalChange('annotation', `annotation-${rowIndex}-${tokenIndex}`, event)
+}
+
+function handleSpeakerInput(event: Event) {
+  recordLocalChange('speaker', 'speaker', event)
 }
 
 function insertIntoText(value: string, insertText: string, cursor: number) {
@@ -275,6 +405,7 @@ function insertIntoText(value: string, insertText: string, cursor: number) {
 }
 
 function insertAnnotationSymbol(symbol: string) {
+  const before = currentDraftSnapshot()
   const matched = matchAnnotationAtStart(symbol)
   const tagType = matched?.tagType ?? getAnnotationType(symbol)
   corpusStore.recordAnnotationSymbol(symbol, tagType)
@@ -293,6 +424,7 @@ function insertAnnotationSymbol(symbol: string) {
       target.cursor,
     )
     activeField.value = { ...target, cursor: target.cursor + symbol.length }
+    recordProgrammaticAnnotation(before)
     return
   }
 
@@ -303,6 +435,7 @@ function insertAnnotationSymbol(symbol: string) {
       target.cursor,
     )
     activeField.value = { ...target, cursor: target.cursor + symbol.length }
+    recordProgrammaticAnnotation(before)
     return
   }
 
@@ -319,10 +452,28 @@ function insertAnnotationSymbol(symbol: string) {
       ...(after ? [{ text: after, kind: 'text' as const }] : []),
     ]
     row.splice(target.tokenIndex, 1, ...replacement)
+    recordProgrammaticAnnotation(before)
     return
   }
 
   row.splice(target.tokenIndex + 1, 0, { text: symbol, kind: 'annotation', tagType })
+  recordProgrammaticAnnotation(before)
+}
+
+function recordProgrammaticAnnotation(before: { rawText: string; speaker: string | null }) {
+  const after = currentDraftSnapshot()
+  if (before.rawText === after.rawText && before.speaker === after.speaker) return
+  localHistory.value.push({
+    kind: 'annotation',
+    fieldKey: 'annotation-insert',
+    timestamp: Date.now(),
+    inputType: 'insertFromPalette',
+    beforeRawText: before.rawText,
+    beforeSpeaker: before.speaker,
+    afterRawText: after.rawText,
+    afterSpeaker: after.speaker,
+  })
+  syncLocalHistoryState()
 }
 
 function handleDoubleClick() {
@@ -344,20 +495,44 @@ function addParallelTurn(position: 'before' | 'after') {
   }
 }
 
-function discardBlankParallelTurn() {
-  if (!canDiscardBlankParallelTurn.value) return
-  corpusStore.discardTurn(props.turn.id)
+function deleteTurn() {
+  if (!canDeleteTurn.value) return
+  corpusStore.deleteUserTurn(props.turn.id)
+}
+
+function editMergedTurn(turn: ParsedCorpusTurn) {
+  if (!props.annotationMode) return
+  emit('edit-turn', turn)
+}
+
+function handleMergedTurnClick(turn: ParsedCorpusTurn) {
+  emit('hold-scroll')
+  if (!props.annotationMode) emit('jump', turn)
+}
+
+function deleteMergedTurn(turn: ParsedCorpusTurn) {
+  if (turn.origin !== 'user-added') return
+  corpusStore.deleteUserTurn(turn.id)
+}
+
+function undoMergedTurn(turn: ParsedCorpusTurn) {
+  if (corpusStore.lastUndoEntry?.turnId !== turn.id) return
+  corpusStore.undoLast()
 }
 
 function saveEdit() {
-  const nextSpeaker = draftSpeaker.value.trim() || null
-  corpusStore.replaceTurnWithLines(props.turn.id, buildRawTextFromRows(), nextSpeaker)
+  flushLocalHistory()
   corpusStore.setEditingTurn(null)
 }
 
 function cancelEdit() {
-  if (canDiscardBlankParallelTurn.value) {
-    discardBlankParallelTurn()
+  resetLocalHistory()
+  if (
+    canDeleteTurn.value
+    && props.turn.rawText.trim() === ''
+    && corpusStore.canUndoTop('insert-block', props.turn.id)
+  ) {
+    corpusStore.undoLast('insert-block', props.turn.id)
     return
   }
 
@@ -367,6 +542,16 @@ function cancelEdit() {
 }
 
 function handleKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+    event.preventDefault()
+    if (event.shiftKey) return
+    const target = event.target
+    if (!(target instanceof HTMLInputElement) || !target.classList.contains('text-input-token')) return
+    if (undoLocal('body-text')) return
+    if (localHistory.value.length === 0) corpusStore.undoLast('body-text', props.turn.id)
+    return
+  }
+
   if (event.key === 'Escape') {
     event.preventDefault()
     cancelEdit()
@@ -388,6 +573,7 @@ function handleTextTokenKeydown(event: KeyboardEvent, rowIndex: number, tokenInd
   if (!token || token.kind !== 'text') return
 
   const cursor = input.selectionStart ?? token.text.length
+  const undoRawText = buildRawTextFromRows()
   const before = token.text.slice(0, cursor)
   const after = token.text.slice(cursor)
   const originalRows = cloneRows(draftRows.value.slice(0, rowIndex))
@@ -417,12 +603,14 @@ function handleTextTokenKeydown(event: KeyboardEvent, rowIndex: number, tokenInd
   const parallelRawText = buildRawText(parallelRows, parallelLeading, parallelTrailing)
   if (!parallelRawText) return
 
+  flushLocalHistory()
   const speaker = draftSpeaker.value.trim() || props.turn.resolvedSpeaker || props.turn.speaker || null
   const parallelId = corpusStore.splitTurnIntoParallel(
     props.turn.id,
     originalRawText,
     parallelRawText,
     speaker,
+    undoRawText,
   )
   if (parallelId) {
     corpusStore.setEditingTurn(parallelId)
@@ -430,8 +618,9 @@ function handleTextTokenKeydown(event: KeyboardEvent, rowIndex: number, tokenInd
 }
 
 function handleLineClick() {
+  emit('hold-scroll')
+
   if (props.annotationMode) {
-    emit('hold-scroll')
     return
   }
 
@@ -441,7 +630,11 @@ function handleLineClick() {
 }
 
 async function copyTurnText() {
-  const text = `${props.turn.resolvedSpeaker || '未标注'}: ${props.turn.rawText}`
+  const rawText = [
+    props.turn.rawText,
+    ...(props.mergedAnnotationTurns ?? []).map(turn => turn.rawText),
+  ].join('\n')
+  const text = `${props.turn.resolvedSpeaker || '未标注'}: ${rawText}`
   try {
     await navigator.clipboard.writeText(text)
   } catch {
@@ -464,17 +657,19 @@ async function copyTurnText() {
   <article
     class="corpus-line"
     :class="[
-      { active, problem: turn.status === 'problem' },
+      { active, problem: hasProblem },
       { annotating: annotationMode },
       { compact: compactTime },
+      { 'revision-pending': revisionState === 'pending' },
+      { 'revision-committed': revisionState === 'committed' },
       `speaker-${turn.resolvedSpeaker || 'unknown'}`,
     ]"
     :data-turn-id="turn.id"
     @click="handleLineClick"
     @dblclick.stop="handleDoubleClick"
   >
-    <span v-if="turn.warnings.length" class="warning-dot" :title="`${turn.warnings.length} 个警告`">
-      {{ turn.warnings.length }}
+    <span v-if="warningCount" class="warning-dot" :title="`${warningCount} 个警告`">
+      {{ warningCount }}
     </span>
 
     <div v-if="!editing" class="quick-actions" @click.stop>
@@ -502,12 +697,20 @@ async function copyTurnText() {
         编辑
       </button>
       <button
-        v-if="annotationMode && canDiscardBlankParallelTurn"
+        v-if="annotationMode && isTopUndoTarget"
         class="quick-btn quick-discard"
-        title="撤销这个新增的空白文本块"
-        @click="discardBlankParallelTurn"
+        title="撤销上一步操作"
+        @click="undoHere"
       >
-        撤销新增
+        撤销
+      </button>
+      <button
+        v-if="annotationMode && canDeleteTurn"
+        class="quick-btn quick-delete"
+        title="删除这个用户新增的文本块"
+        @click="deleteTurn"
+      >
+        删除
       </button>
     </div>
     <header class="line-header">
@@ -540,6 +743,7 @@ async function copyTurnText() {
           class="speaker-input"
           placeholder="&#26410;&#26631;&#27880;"
           spellcheck="false"
+          @input="handleSpeakerInput"
         />
       </label>
       <div class="editable-lines" :aria-label="turn.rawText">
@@ -584,7 +788,7 @@ async function copyTurnText() {
               @focus="setActiveField($event, rowIndex, tokenIndex, 'token')"
               @click="setActiveField($event, rowIndex, tokenIndex, 'token')"
               @keyup="setActiveField($event, rowIndex, tokenIndex, 'token')"
-              @input="updateAnnotationType(token)"
+              @input="handleAnnotationTokenInput($event, token, rowIndex, tokenIndex)"
             />
           </template>
           <input
@@ -619,6 +823,14 @@ async function copyTurnText() {
         </div>
       </div>
       <div class="editor-actions">
+        <button
+          v-if="canUndoHere"
+          type="button"
+          class="text-button"
+          @click="undoHere"
+        >
+          撤销上一步
+        </button>
         <button type="button" class="text-button" @click="cancelEdit">&#21462;&#28040;</button>
         <button type="button" class="primary-button" @click="saveEdit">&#20445;&#23384;&#26631;&#27880;</button>
       </div>
@@ -639,15 +851,60 @@ async function copyTurnText() {
       </div>
     </div>
 
+    <div
+      v-if="mergedInlineRows.length"
+      class="merged-annotation-lines"
+      aria-label="合并显示的标注行"
+    >
+      <div
+        v-for="item in mergedInlineRows"
+        :key="item.turn.id"
+        class="merged-annotation-line"
+        :data-turn-id="item.turn.id"
+        @click.stop="handleMergedTurnClick(item.turn)"
+        @dblclick.stop="editMergedTurn(item.turn)"
+      >
+        <div class="merged-annotation-content">
+          <div v-for="(row, rowIndex) in item.rows" :key="rowIndex" class="inline-row">
+            <span
+              v-for="(token, tokenIndex) in row"
+              :key="`${rowIndex}-${tokenIndex}`"
+              :class="[
+                token.kind === 'annotation' ? 'annotation-token' : 'text-token',
+                token.kind === 'annotation' && token.tagType ? `tag-${token.tagType}` : '',
+              ]"
+            >
+              {{ token.text }}
+            </span>
+          </div>
+        </div>
+        <div v-if="annotationMode" class="merged-annotation-actions" @click.stop>
+          <button type="button" @click="editMergedTurn(item.turn)">编辑</button>
+          <button
+            v-if="corpusStore.lastUndoEntry?.turnId === item.turn.id"
+            type="button"
+            @click="undoMergedTurn(item.turn)"
+          >
+            撤销
+          </button>
+          <button
+            v-if="item.turn.origin === 'user-added'"
+            type="button"
+            class="merged-delete"
+            @click="deleteMergedTurn(item.turn)"
+          >
+            删除
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="annotationMode && !editing" class="parallel-add-actions" @click.stop>
       <span>并行发言</span>
       <button type="button" @click="addParallelTurn('before')">在上方添加</button>
       <button type="button" @click="addParallelTurn('after')">在下方添加</button>
     </div>
 
-    <footer v-if="turn.warnings.length" class="warnings">
-      <span>&#35686;&#21578; {{ turn.warnings.length }}</span>
-    </footer>
   </article>
 </template>
 
@@ -753,6 +1010,16 @@ async function copyTurnText() {
   font-size: 10px;
 }
 
+.corpus-line.revision-pending {
+  outline: 2px solid #e9a91b;
+  outline-offset: -1px;
+}
+
+.corpus-line.revision-committed {
+  outline: 2px solid #2f9e63;
+  outline-offset: -1px;
+}
+
 .turn-id {
   border-radius: 999px;
   background: #e8f0ff;
@@ -790,6 +1057,64 @@ async function copyTurnText() {
 .inline-row {
   display: block;
   overflow-wrap: anywhere;
+}
+
+.merged-annotation-lines {
+  display: grid;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.merged-annotation-line {
+  position: relative;
+  display: flex;
+  min-height: 22px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.merged-annotation-content {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.merged-annotation-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  opacity: 0;
+  visibility: hidden;
+}
+
+.merged-annotation-line:hover .merged-annotation-actions,
+.merged-annotation-line:focus-within .merged-annotation-actions {
+  opacity: 1;
+  visibility: visible;
+}
+
+.merged-annotation-actions button {
+  border: 1px solid rgb(36 42 54 / 10%);
+  border-radius: 5px;
+  background: #fff;
+  color: #596474;
+  cursor: pointer;
+  padding: 2px 6px;
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.merged-annotation-actions button:hover {
+  border-color: rgb(121 80 242 / 30%);
+  background: #f3eeff;
+  color: #7950f2;
+}
+
+.merged-annotation-actions .merged-delete:hover {
+  border-color: rgb(194 59 42 / 32%);
+  background: #fff0ed;
+  color: #c23b2a;
 }
 
 .parallel-add-actions {
@@ -1050,17 +1375,6 @@ async function copyTurnText() {
 .primary-button { background: #2f7fd3; color: #fff; }
 .primary-button:disabled { background: #aeb8c6; cursor: not-allowed; }
 
-.warnings { margin-top: 7px; }
-.warnings span {
-  display: inline-flex;
-  border-radius: 999px;
-  padding: 3px 8px;
-  background: #fff3bf;
-  color: #9a5b00;
-  font-size: 12px;
-  font-weight: 650;
-}
-
 .warning-dot {
   position: absolute;
   top: 6px;
@@ -1113,6 +1427,7 @@ async function copyTurnText() {
 
 .quick-btn.quick-jump:hover { background: #edf4ff; color: #2f7fd3; border-color: rgb(47 127 211 / 30%); }
 .quick-btn.quick-edit:hover { background: #f3eeff; color: #7950f2; border-color: rgb(121 80 242 / 30%); }
+.quick-btn.quick-delete:hover { background: #fff0ed; color: #c23b2a; border-color: rgb(194 59 42 / 32%); }
 
 @media (prefers-reduced-motion: reduce) {
   .corpus-line.active { animation: none; }

@@ -14,8 +14,14 @@ const props = withDefaults(defineProps<{
   audioUrl: '',
   audioName: '',
 })
+const emit = defineEmits<{
+  'playback-change': [playing: boolean]
+}>()
 const audioReady = ref(false)
 const audioError = ref<string | null>(null)
+const waveformState = ref<'processing' | 'ready' | 'failed'>('processing')
+const waveformQuality = ref<'none' | 'coarse' | 'final'>('none')
+const waveformError = ref<string | null>(null)
 const isPlaying = ref(false)
 const currentTime = ref(0)
 const duration = ref(0)
@@ -38,7 +44,9 @@ const corpusStore = useCorpusStore()
 const ZOOM_WINDOW_SECONDS = 60
 
 let wavesurfer: WaveSurfer | null = null
+let mediaElement: HTMLAudioElement | null = null
 let regions: ReturnType<typeof RegionsPlugin.create> | null = null
+let unsubscribePeaksUpdated: (() => void) | null = null
 let skipRepeatTimer: ReturnType<typeof window.setInterval> | null = null
 let audioLoadToken = 0
 let annotationLoop:
@@ -54,12 +62,21 @@ const manualLoop = ref<{
   end: number
 } | null>(null)
 let suppressNextSeekClick = false
+let currentPeaksAudioId = ''
+
+function setPlaying(playing: boolean) {
+  isPlaying.value = playing
+  emit('playback-change', playing)
+}
 
 const statusText = computed(() => {
   if (audioError.value) return audioError.value
   if (!props.audioUrl) return '请上传音频'
-  if (audioReady.value) return '音频已就绪'
-  return '正在加载音频'
+  if (!audioReady.value) return '正在加载音频'
+  if (waveformState.value === 'failed') return '音频可播放，波形生成失败'
+  if (waveformQuality.value === 'final') return '音频与波形已就绪'
+  if (waveformQuality.value === 'coarse') return '粗波形已显示，正在优化'
+  return '音频可播放，正在生成波形'
 })
 
 const currentTurn = computed(() => {
@@ -385,35 +402,93 @@ function resetAudioState() {
   resetWaveformZoom()
   audioReady.value = false
   audioError.value = null
-  isPlaying.value = false
+  waveformState.value = 'processing'
+  waveformQuality.value = 'none'
+  waveformError.value = null
+  setPlaying(false)
   currentTime.value = 0
   duration.value = 0
 }
 
+function applyPeakSnapshot(
+  snapshot: Awaited<ReturnType<Window['annotationDesktop']['getProjectAudioPeaks']>>,
+  loadToken: number,
+) {
+  if (loadToken !== audioLoadToken || !wavesurfer) return
+  currentPeaksAudioId = snapshot.audioId || currentPeaksAudioId
+  waveformState.value = snapshot.state
+  waveformQuality.value = snapshot.quality
+  waveformError.value = snapshot.error ?? null
+  if (snapshot.duration && Number.isFinite(snapshot.duration)) duration.value = snapshot.duration
+  if (snapshot.peaks?.length && snapshot.duration) {
+    wavesurfer.setOptions({ peaks: snapshot.peaks, duration: snapshot.duration })
+    createRegions()
+  }
+}
+
+function handleMediaMetadata() {
+  if (!mediaElement) return
+  const mediaDuration = mediaElement.duration
+  if (Number.isFinite(mediaDuration) && mediaDuration > 0) duration.value = mediaDuration
+  createRegions()
+}
+
+function handleMediaCanPlay() {
+  audioReady.value = true
+  audioError.value = null
+  handleMediaMetadata()
+}
+
+function handleMediaError() {
+  audioReady.value = false
+  audioError.value = props.audioName ? `音频加载失败：${props.audioName}` : '音频加载失败，请重新上传'
+}
+
 async function loadAudioSource(audioUrl: string) {
-  if (!wavesurfer) return
+  if (!wavesurfer || !mediaElement) return
 
   const loadToken = audioLoadToken + 1
   audioLoadToken = loadToken
   resetAudioState()
+  currentPeaksAudioId = ''
+
+  mediaElement.pause()
+  mediaElement.removeAttribute('src')
+  mediaElement.load()
+  wavesurfer.empty()
 
   if (!audioUrl) {
-    wavesurfer.empty()
     regions?.clearRegions()
     return
   }
 
+  mediaElement.src = audioUrl
+  mediaElement.load()
+
+  const isDesktopAudio = audioUrl.startsWith('annotation-audio://') && Boolean(window.annotationDesktop?.getProjectAudioPeaks)
+
   try {
     const peakResult = await fetchAudioPeaks(audioUrl)
     if (loadToken !== audioLoadToken || !wavesurfer) return
-
-    if (peakResult.success && peakResult.peaks?.length && peakResult.duration) {
-      await wavesurfer.load(audioUrl, peakResult.peaks, peakResult.duration)
+    if (isDesktopAudio) {
+      applyPeakSnapshot(peakResult as Awaited<ReturnType<Window['annotationDesktop']['getProjectAudioPeaks']>>, loadToken)
+      return
+    }
+    if (peakResult.peaks?.length && peakResult.duration) {
+      waveformState.value = 'ready'
+      waveformQuality.value = 'final'
+      wavesurfer.setOptions({ peaks: peakResult.peaks, duration: peakResult.duration })
       return
     }
   } catch (error) {
-    console.warn('[audio] 波形数据加载失败，尝试直接加载音频：', error)
-    // Fall back to WaveSurfer's regular loading path for non-WAV files or peak failures.
+    if (isDesktopAudio) {
+      console.warn('[audio] 波形数据加载失败，音频播放不受影响：', error)
+      waveformState.value = 'failed'
+      waveformQuality.value = 'none'
+      waveformError.value = error instanceof Error ? error.message : '波形生成失败'
+      return
+    }
+    console.warn('[audio] 波形数据加载失败，保留非桌面模式原有加载路径：', error)
   }
 
   if (loadToken !== audioLoadToken || !wavesurfer) return
@@ -560,6 +635,12 @@ onMounted(() => {
 
   regions = RegionsPlugin.create()
 
+  mediaElement = document.createElement('audio')
+  mediaElement.preload = 'metadata'
+  mediaElement.addEventListener('loadedmetadata', handleMediaMetadata)
+  mediaElement.addEventListener('canplay', handleMediaCanPlay)
+  mediaElement.addEventListener('error', handleMediaError)
+
   wavesurfer = WaveSurfer.create({
     container: waveformRef.value,
     waveColor: '#cdc3b5',
@@ -570,13 +651,12 @@ onMounted(() => {
     barWidth: 2,
     barRadius: 2,
     normalize: true,
+    media: mediaElement,
     plugins: [regions],
   })
 
   wavesurfer.on('ready', () => {
-    audioReady.value = true
-    audioError.value = null
-    duration.value = wavesurfer?.getDuration() ?? 0
+    if (mediaElement && mediaElement.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) handleMediaCanPlay()
     createRegions()
   })
 
@@ -587,8 +667,6 @@ onMounted(() => {
   })
 
   wavesurfer.on('timeupdate', time => {
-    audioReady.value = true
-    audioError.value = null
     updatePlaybackTime(time)
   })
 
@@ -601,20 +679,25 @@ onMounted(() => {
   })
 
   wavesurfer.on('play', () => {
-    isPlaying.value = true
+    setPlaying(true)
   })
 
   wavesurfer.on('pause', () => {
-    isPlaying.value = false
+    setPlaying(false)
   })
 
   wavesurfer.on('finish', () => {
-    isPlaying.value = false
+    setPlaying(false)
   })
 
   regions.on('region-clicked', region => {
     corpusStore.activeTurnId = region.id
   })
+
+  unsubscribePeaksUpdated = window.annotationDesktop?.onProjectAudioPeaksUpdated?.(({ audioId, snapshot }) => {
+    if (!currentPeaksAudioId || audioId !== currentPeaksAudioId) return
+    applyPeakSnapshot(snapshot, audioLoadToken)
+  }) ?? null
 
   loadAudioSource(props.audioUrl)
   createRegions()
@@ -665,9 +748,21 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  setPlaying(false)
   document.removeEventListener('keydown', handleKeyboard)
   stopSkipRepeat()
+  unsubscribePeaksUpdated?.()
+  unsubscribePeaksUpdated = null
+  if (mediaElement) {
+    mediaElement.removeEventListener('loadedmetadata', handleMediaMetadata)
+    mediaElement.removeEventListener('canplay', handleMediaCanPlay)
+    mediaElement.removeEventListener('error', handleMediaError)
+    mediaElement.pause()
+    mediaElement.removeAttribute('src')
+    mediaElement.load()
+  }
   wavesurfer?.destroy()
+  mediaElement = null
 })
 </script>
 
@@ -677,7 +772,7 @@ onBeforeUnmount(() => {
       <div class="waveform-header">
         <div class="header-left">
           <div class="deck-label">音频面板</div>
-          <span class="audio-status" :class="{ error: audioError }">{{ statusText }}</span>
+          <span class="audio-status" :class="{ error: audioError || waveformState === 'failed' }" :title="waveformError || undefined">{{ statusText }}</span>
         </div>
         <div class="header-right">
           <span class="time-display">

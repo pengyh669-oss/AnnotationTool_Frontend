@@ -5,6 +5,9 @@ import { config as loadEnv } from 'dotenv'
 import { randomUUID } from 'node:crypto'
 import { ProjectStorage } from './projectStorage'
 import { AsrBackend, AsrBackendError } from './asrBackend'
+import { AudioPeaksService, type AudioPeaksSnapshot } from './audioPeaks'
+import { createAudioFileResponse } from './audioProtocol'
+import { migrateDevelopmentStorage } from './storageBootstrap'
 
 type ApiKeyProvider = 'volcengine-asr' | 'generic'
 type ApiKeyRecord = { id: string; name: string; key: string; provider: ApiKeyProvider; model?: string }
@@ -18,12 +21,13 @@ type StartupStatus = {
 const VOLC_ASR_MODEL = 'volc.seedasr.auc'
 const VOLCENGINE_API_KEY_URL = 'https://console.volcengine.com/speech/new/setting/apikeys?projectName=default'
 
-const DEV_STORAGE_ROOT = resolve(process.cwd(), 'storage')
+const LEGACY_DEV_STORAGE_ROOT = resolve(process.cwd(), 'storage')
 protocol.registerSchemesAsPrivileged([
   { scheme: 'annotation-audio', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
 ])
-const configRoot = () => app.isPackaged ? app.getPath('userData') : DEV_STORAGE_ROOT
-const configPath = () => join(configRoot(), '.env')
+const configRoot = () => app.getPath('userData')
+const defaultStorageRoot = () => app.isPackaged ? configRoot() : join(configRoot(), 'development-storage')
+const configPath = () => join(configRoot(), app.isPackaged ? '.env' : '.env.development')
 
 function ensureDirectory(path: string) {
   if (!existsSync(path)) mkdirSync(path, { recursive: true })
@@ -32,7 +36,7 @@ function ensureDirectory(path: string) {
 function readSettings() {
   ensureDirectory(configRoot())
   loadEnv({ path: configPath(), override: true, quiet: true })
-  const storageRoot = process.env.ANNOTATION_TOOL_STORAGE_ROOT || configRoot()
+  const storageRoot = process.env.ANNOTATION_TOOL_STORAGE_ROOT || defaultStorageRoot()
   ensureDirectory(join(storageRoot, 'projects'))
   return { storageRoot }
 }
@@ -48,7 +52,18 @@ function writeSettings(values: Record<string, string | undefined>) {
   loadEnv({ path: configPath(), override: true, quiet: true })
 }
 
-const projectStorage = new ProjectStorage(() => readSettings().storageRoot)
+function audioToolPaths() {
+  const root = app.isPackaged
+    ? join(process.resourcesPath, 'ffmpeg')
+    : resolve(process.cwd(), 'vendor', 'ffmpeg')
+  return {
+    ffmpeg: join(root, 'ffmpeg.exe'),
+    ffprobe: join(root, 'ffprobe.exe'),
+  }
+}
+
+const audioPeaksService = new AudioPeaksService(() => readSettings().storageRoot, audioToolPaths)
+const projectStorage = new ProjectStorage(() => readSettings().storageRoot, audioPeaksService)
 const asrBackend = new AsrBackend()
 let mainWindow: BrowserWindow | null = null
 let splashWindow: BrowserWindow | null = null
@@ -58,6 +73,12 @@ let startupStatus: StartupStatus = {
   total: 0,
   message: '正在准备本地工作区…',
 }
+
+audioPeaksService.on('updated', (audioId: string, snapshot: AudioPeaksSnapshot) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('projects:audio-peaks-updated', { audioId, snapshot })
+  }
+})
 
 function updateStartupStatus(next: StartupStatus) {
   startupStatus = next
@@ -140,9 +161,11 @@ function registerIpc() {
   ipcMain.handle('settings:pick-storage', async () => {
     const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
     if (result.canceled || !result.filePaths[0]) return null
+    await audioPeaksService.cancelAll()
     const previousRoot = readSettings().storageRoot
     const migratedRoot = projectStorage.migrateStorage(result.filePaths[0])
     writeSettings({ ANNOTATION_TOOL_STORAGE_ROOT: migratedRoot })
+    audioPeaksService.cleanupTemporaryFiles()
     if (resolve(previousRoot) !== resolve(migratedRoot)) projectStorage.removeManagedData(previousRoot)
     return migratedRoot
   })
@@ -162,8 +185,32 @@ function registerIpc() {
     const result = await projectStorage.audioPeaks(id)
     return { success: true, ...result }
   })
-  ipcMain.handle('projects:remove', (_event, id: string) => projectStorage.remove(id))
-  ipcMain.handle('projects:save-json', (_event, id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => projectStorage.saveJson(id, type, turns))
+  ipcMain.handle('projects:remove', (_event, id: string) => {
+    try {
+      projectStorage.remove(id)
+      return { success: true as const, projects: projectStorage.list() }
+    } catch (error) {
+      return {
+        success: false as const,
+        error: error instanceof Error ? error.message : '删除历史记录失败',
+        projects: projectStorage.list(),
+      }
+    }
+  })
+  ipcMain.handle('projects:save-json', async (_event, id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => {
+    if (type !== 'export') return projectStorage.saveJson(id, type, turns)
+    const options = {
+      title: '导出标注 JSON',
+      defaultPath: join(app.getPath('documents'), projectStorage.suggestedExportFilename(id)),
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+      properties: ['showOverwriteConfirmation', 'createDirectory'] as Array<'showOverwriteConfirmation' | 'createDirectory'>,
+    }
+    const result = mainWindow && !mainWindow.isDestroyed()
+      ? await dialog.showSaveDialog(mainWindow, options)
+      : await dialog.showSaveDialog(options)
+    if (result.canceled || !result.filePath) return { success: false as const, canceled: true as const }
+    return { ...projectStorage.exportJsonAndRemove(id, turns, result.filePath), projects: projectStorage.list() }
+  })
   ipcMain.handle('projects:download-url', (_event, audioUrl: string) => projectStorage.downloadFromUrl(
     audioUrl,
     url => asrBackend.recognize(activeVolcAsrKey(), url),
@@ -272,14 +319,29 @@ function createSplashWindow() {
 }
 
 app.whenReady().then(() => {
+  if (!app.isPackaged) {
+    const migration = migrateDevelopmentStorage(
+      LEGACY_DEV_STORAGE_ROOT,
+      defaultStorageRoot(),
+      join(LEGACY_DEV_STORAGE_ROOT, '.env'),
+      configPath(),
+    )
+    if (migration.migrated) {
+      console.info(`[storage] migrated ${migration.projects} projects and ${migration.files} files to AppData; skipped ${migration.skipped} inaccessible entries`)
+    }
+  }
   readSettings()
-  protocol.registerFileProtocol('annotation-audio', (request, callback) => {
+  audioPeaksService.cleanupTemporaryFiles()
+  protocol.handle('annotation-audio', request => {
     try {
       const url = new URL(request.url)
       if (url.hostname !== 'project') throw new Error('Invalid audio URL')
-      callback({ path: projectStorage.audioPath(url.pathname.replace(/^\//, '')) })
-    } catch (error) {
-      callback({ error: -6 })
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } })
+      }
+      return createAudioFileResponse(request, projectStorage.audioPath(url.pathname.replace(/^\//, '')))
+    } catch {
+      return new Response('Audio not found', { status: 404 })
     }
   })
   registerIpc()
@@ -312,5 +374,8 @@ app.whenReady().then(() => {
   })
 })
 
-app.on('before-quit', () => asrBackend.stop())
+app.on('before-quit', () => {
+  audioPeaksService.shutdown()
+  asrBackend.stop()
+})
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })

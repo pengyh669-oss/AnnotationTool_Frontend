@@ -18,6 +18,7 @@ const keyValue = ref('')
 const keyProvider = ref<ApiKeyProvider>('volcengine-asr')
 const revealed = ref<Record<string, string>>({})
 const message = ref('')
+const deletingProjectIds = ref<Set<string>>(new Set())
 const showKeyForm = ref(false)
 const showAllProjects = ref(false)
 const showAllJsonHistory = ref(false)
@@ -102,13 +103,20 @@ const statusText: Record<Project['status'], string> = {
   failed: '处理失败',
 }
 async function removeProject(project: Project) {
+  if (deletingProjectIds.value.has(project.id)) return
   if (!window.confirm(`确定彻底删除历史记录「${project.name}」吗？项目中的音频、JSON、草稿和导出文件都会被永久删除，且无法恢复。`)) return
+  deletingProjectIds.value = new Set(deletingProjectIds.value).add(project.id)
   try {
-    await window.annotationDesktop.removeProject(project.id)
-    projects.value = projects.value.filter(item => item.id !== project.id)
-    message.value = '历史记录及其本地文件已彻底删除'
+    const result = await window.annotationDesktop.removeProject(project.id)
+    projects.value = result.projects
+    message.value = result.success ? '历史记录及其本地文件已彻底删除' : `删除失败：${result.error}`
   } catch (error) {
     message.value = error instanceof Error ? `删除失败：${error.message}` : '删除失败，请重试'
+    await refresh()
+  } finally {
+    const next = new Set(deletingProjectIds.value)
+    next.delete(project.id)
+    deletingProjectIds.value = next
   }
 }
 async function addKey() {
@@ -176,8 +184,8 @@ onBeforeUnmount(() => systemThemeQuery.removeEventListener('change', handleSyste
     </section>
     <section>
       <div class="section-heading"><div><h2>用户上传历史</h2><p v-if="projects.length > initialProjectCount && !showAllProjects" class="history-summary">显示最近 {{ initialProjectCount }} 个项目，另有 {{ hiddenProjectCount }} 个历史项目已收起</p></div><button v-if="projects.length > initialProjectCount" class="history-toggle" type="button" :aria-expanded="showAllProjects" @click="showAllProjects = !showAllProjects">{{ showAllProjects ? '收起历史项目' : '查看所有项目' }}</button></div>
-      <div v-if="projects.length" class="project-history">
-        <div class="record-grid"><article v-for="project in visibleProjects" :key="project.id"><div class="record-title"><strong>{{ project.name }}</strong><span class="project-status" :class="`status-${project.status}`">{{ statusText[project.status] }}</span></div><span>{{ project.jsonFilename || '尚未生成 JSON' }}</span><span>{{ project.audioFilename || '尚未上传音频' }}</span><span v-if="project.error" class="project-error">{{ project.error }}</span><time>{{ new Date(project.updatedAt).toLocaleString() }}</time><div class="record-actions"><button v-if="project.status === 'ready'" type="button" @click="emit('openProject', project.id)">打开项目</button><button class="delete-project-btn" type="button" @click="removeProject(project)">删除记录</button></div></article></div>
+        <div v-if="projects.length" class="project-history">
+          <div class="record-grid"><article v-for="project in visibleProjects" :key="project.id"><div class="record-title"><strong>{{ project.name }}</strong><span class="project-status" :class="`status-${project.status}`">{{ statusText[project.status] }}</span></div><span>{{ project.jsonFilename || '尚未生成 JSON' }}</span><span>{{ project.audioFilename || '尚未上传音频' }}</span><span v-if="project.error" class="project-error">{{ project.error }}</span><time>{{ new Date(project.updatedAt).toLocaleString() }}</time><div class="record-actions"><button v-if="project.status === 'ready'" type="button" @click="emit('openProject', project.id)">打开项目</button><button class="delete-project-btn" type="button" :disabled="deletingProjectIds.has(project.id)" @click="removeProject(project)">{{ deletingProjectIds.has(project.id) ? '正在删除…' : '删除记录' }}</button></div></article></div>
         <div v-if="hiddenProjectCount && !showAllProjects" class="history-fade" aria-hidden="true"><span>还有 {{ hiddenProjectCount }} 个历史项目</span><i></i><i></i></div>
       </div>
       <p v-else class="empty">暂未保存本地项目。上传一组 JSON 与音频后会显示在这里。</p>

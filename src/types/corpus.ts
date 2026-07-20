@@ -20,6 +20,26 @@ export interface RawCorpusTurnGroup {
 export type RawCorpusInput = RawCorpusLine[] | RawCorpusTurnGroup[]
 
 export type CorpusStatus = 'unchecked' | 'checked' | 'problem'
+export type TurnOrigin = 'source' | 'user-added'
+export type UndoOperationType =
+  | 'body-text'
+  | 'annotation'
+  | 'speaker'
+  | 'insert-block'
+  | 'delete-block'
+  | 'split-block'
+
+export interface PersistedTurnMeta {
+  stableId: string
+  origin: TurnOrigin
+  committedModified: boolean
+  pending: boolean
+}
+
+export interface CorpusSidecar {
+  version: 1
+  turns: PersistedTurnMeta[]
+}
 
 export type LinguisticTagType =
   | 'overlap'
@@ -84,4 +104,6 @@ export interface ParsedCorpusTurn {
   groupId: string
   status: CorpusStatus
   warnings: CorpusWarning[]
+  origin: TurnOrigin
+  committedModified: boolean
 }

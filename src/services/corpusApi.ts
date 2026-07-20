@@ -1,5 +1,5 @@
 import axios from 'axios'
-import type { ParsedCorpusTurn, RawCorpusInput } from '@/types/corpus'
+import type { CorpusSidecar, ParsedCorpusTurn, RawCorpusInput } from '@/types/corpus'
 
 export interface UploadHistoryItem {
   filename: string
@@ -27,6 +27,18 @@ export async function fetchCorpusByPath(filePath: string): Promise<RawCorpusInpu
   return response.data
 }
 
+export async function fetchCorpusSidecar(filePath: string): Promise<CorpusSidecar | null> {
+  try {
+    const response = await axios.get<CorpusSidecar>(`${filePath}.annotation-state.json`, {
+      headers: { 'Cache-Control': 'no-cache' },
+      params: { t: Date.now() },
+    })
+    return response.data?.version === 1 && Array.isArray(response.data.turns) ? response.data : null
+  } catch {
+    return null
+  }
+}
+
 export async function fetchUploadHistory(): Promise<UploadHistoryItem[]> {
   try {
     const response = await axios.get<UploadHistoryItem[]>('/old_data/history.json', {
@@ -44,7 +56,9 @@ export async function fetchUploadHistory(): Promise<UploadHistoryItem[]> {
 }
 
 export interface AudioPeaksResult {
-  success: boolean
+  audioId?: string
+  state: 'processing' | 'ready' | 'failed'
+  quality: 'none' | 'coarse' | 'final'
   duration?: number
   peaks?: number[][]
   error?: string
@@ -54,13 +68,15 @@ export async function fetchAudioPeaks(audioPath: string): Promise<AudioPeaksResu
   if (audioPath.startsWith('annotation-audio://') && window.annotationDesktop?.getProjectAudioPeaks) {
     return window.annotationDesktop.getProjectAudioPeaks(audioPath)
   }
-  const response = await axios.get<AudioPeaksResult>('/api/audio/peaks', {
+  const response = await axios.get<{ success: boolean; duration?: number; peaks?: number[][]; error?: string }>('/api/audio/peaks', {
     params: {
       path: audioPath,
       t: Date.now(),
     },
   })
-  return response.data
+  return response.data.success
+    ? { state: 'ready', quality: 'final', duration: response.data.duration, peaks: response.data.peaks }
+    : { state: 'failed', quality: 'none', error: response.data.error }
 }
 
 export async function saveTurn(turn: ParsedCorpusTurn) {
@@ -128,11 +144,13 @@ export async function saveCorpusDraft(
   sourceFilename: string,
   sourcePath: string,
   turns: ParsedCorpusTurn[],
+  sidecar: CorpusSidecar,
 ): Promise<CorpusExportResult> {
   const response = await axios.post<CorpusExportResult>('/api/corpus/draft', {
     sourceFilename,
     sourcePath,
     turns: serializeTurns(turns),
+    sidecar,
   })
   return response.data
 }
@@ -141,11 +159,13 @@ export async function commitCorpusChanges(
   sourceFilename: string,
   sourcePath: string,
   turns: ParsedCorpusTurn[],
+  sidecar: CorpusSidecar,
 ): Promise<CorpusExportResult> {
   const response = await axios.post<CorpusExportResult>('/api/corpus/commit', {
     sourceFilename,
     sourcePath,
     turns: serializeTurns(turns),
+    sidecar,
   })
   return response.data
 }

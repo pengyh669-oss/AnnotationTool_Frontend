@@ -1,6 +1,7 @@
 import {
   copyFileSync,
   closeSync,
+  chmodSync,
   cpSync,
   createReadStream,
   createWriteStream,
@@ -11,6 +12,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -21,7 +23,21 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename, extname, join, resolve, sep } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { createWavPeaks } from './audioPeaks'
+import { AudioPeaksService } from './audioPeaks'
+import type { CorpusSidecar } from '../types/corpus'
+
+type ProjectJsonPayload = {
+  turns: unknown
+  sidecar?: CorpusSidecar
+}
+
+function normalizeProjectJsonPayload(payload: unknown): ProjectJsonPayload {
+  if (payload && typeof payload === 'object' && 'turns' in payload) {
+    const candidate = payload as ProjectJsonPayload
+    return { turns: candidate.turns, sidecar: candidate.sidecar }
+  }
+  return { turns: payload }
+}
 
 export type ProjectStatus =
   | 'waiting_audio'
@@ -66,7 +82,7 @@ type PendingMeta = {
 
 export type StageResult = {
   pending?: ProjectDescriptor
-  opened?: { project: ProjectDescriptor; corpus: unknown }
+  opened?: { project: ProjectDescriptor; corpus: unknown; sidecar?: CorpusSidecar | null }
 }
 
 export type GeneratedAnnotationLine = {
@@ -83,6 +99,32 @@ const VOLC_WAV_FORMAT_ERROR = 'AI 生成首版仅支持 PCM WAV 44.1kHz、16-bit
 
 function ensureDirectory(path: string) {
   if (!existsSync(path)) mkdirSync(path, { recursive: true })
+}
+
+function removeEntryWithPermissionRetry(path: string) {
+  try {
+    rmSync(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+  } catch (error) {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EPERM') throw error
+    try { chmodSync(path, 0o700) } catch { /* Keep the original removal error when ACL repair is not permitted. */ }
+    rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 })
+  }
+}
+
+function removeManagedDirectoryMetadataLast(root: string) {
+  const entries = readdirSync(root, { withFileTypes: true })
+  for (const entry of entries) {
+    if (entry.name === 'meta.json') continue
+    removeEntryWithPermissionRetry(join(root, entry.name))
+  }
+  removeEntryWithPermissionRetry(join(root, 'meta.json'))
+  try {
+    rmdirSync(root)
+  } catch (error) {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EPERM') throw error
+    try { chmodSync(root, 0o700) } catch { /* Retry below and surface a clear failure if it remains inaccessible. */ }
+    rmdirSync(root)
+  }
 }
 
 function validateVolcWavFormat(path: string) {
@@ -204,7 +246,10 @@ function normalizeSourceUrl(sourceUrl: string) {
 }
 
 export class ProjectStorage {
-  constructor(private readonly getStorageRoot: () => string) {}
+  constructor(
+    private readonly getStorageRoot: () => string,
+    private readonly audioPeaksService: AudioPeaksService,
+  ) {}
 
   private projectsRoot() {
     const root = join(this.getStorageRoot(), 'projects')
@@ -277,6 +322,7 @@ export class ProjectStorage {
     if (stillReferenced) return
     const path = this.sharedAudioPath(audioId)
     rmSync(path, { force: true, maxRetries: 3, retryDelay: 100 })
+    this.audioPeaksService.cancelAndRemove(audioId)
   }
 
   private writeProject(meta: ProjectMeta) {
@@ -298,6 +344,19 @@ export class ProjectStorage {
     return {
       ...meta,
       audioUrl: meta.audioFilename ? `annotation-audio://project/${meta.id}` : undefined,
+    }
+  }
+
+  private readAnnotationSidecar(id: string): CorpusSidecar | null {
+    const sidecarPath = join(this.projectRoot(id), 'annotation-state.json')
+    if (!existsSync(sidecarPath)) return null
+    try {
+      const parsed = JSON.parse(readFileSync(sidecarPath, 'utf8')) as Partial<CorpusSidecar>
+      return parsed.version === 1 && Array.isArray(parsed.turns)
+        ? parsed as CorpusSidecar
+        : null
+    } catch {
+      return null
     }
   }
 
@@ -335,6 +394,7 @@ export class ProjectStorage {
     ensureDirectory(join(root, 'exports'))
     verifiedCopy(jsonPath, join(root, 'source.json'))
     const audioId = this.storeSharedAudio(audioPath)
+    this.audioPeaksService.schedule(audioId, this.sharedAudioPath(audioId))
     const now = new Date().toISOString()
     const meta: ProjectMeta = {
       id,
@@ -353,18 +413,54 @@ export class ProjectStorage {
   }
 
   list() {
-    const projects = readdirSync(this.projectsRoot(), { withFileTypes: true })
+    const projects: ProjectDescriptor[] = readdirSync(this.projectsRoot(), { withFileTypes: true })
       .filter(item => item.isDirectory())
       .flatMap(item => {
-        try { return [this.descriptor(this.readProject(item.name))] } catch { return [] }
+        try {
+          return [this.descriptor(this.readProject(item.name))]
+        } catch {
+          try {
+            safeId(item.name)
+            const info = statSync(join(this.projectsRoot(), item.name))
+            return [{
+              id: item.name,
+              name: '待清理的损坏记录',
+              sourceType: 'local',
+              status: 'failed',
+              createdAt: info.birthtime.toISOString(),
+              updatedAt: info.mtime.toISOString(),
+              error: '项目元数据缺失或目录权限异常，请删除此记录',
+              artifacts: [],
+            }]
+          } catch {
+            return []
+          }
+        }
       })
-    const pending = readdirSync(this.pendingRoot(), { withFileTypes: true })
+    const pending: ProjectDescriptor[] = readdirSync(this.pendingRoot(), { withFileTypes: true })
       .filter(item => item.isDirectory())
       .flatMap(item => {
         try {
           const meta = JSON.parse(readFileSync(join(this.pendingPath(item.name), 'meta.json'), 'utf8')) as PendingMeta
           return [{ ...meta, name: meta.jsonFilename || meta.audioFilename || '未配对文件', sourceType: 'local' as const, artifacts: [] }]
-        } catch { return [] }
+        } catch {
+          try {
+            safeId(item.name)
+            const info = statSync(join(this.pendingRoot(), item.name))
+            return [{
+              id: item.name,
+              name: '待清理的未完成记录',
+              sourceType: 'local',
+              status: 'failed',
+              createdAt: info.birthtime.toISOString(),
+              updatedAt: info.mtime.toISOString(),
+              error: '未完成记录的元数据缺失或目录权限异常，请删除此记录',
+              artifacts: [],
+            }]
+          } catch {
+            return []
+          }
+        }
       })
     return [...projects, ...pending].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   }
@@ -377,6 +473,7 @@ export class ProjectStorage {
     return {
       project: this.descriptor(meta),
       corpus: JSON.parse(readFileSync(join(this.projectRoot(id), 'source.json'), 'utf8')) as unknown,
+      sidecar: this.readAnnotationSidecar(id),
     }
   }
 
@@ -384,15 +481,17 @@ export class ProjectStorage {
     const projectPath = this.projectRoot(id)
     const pendingPath = this.pendingPath(id)
     if (existsSync(projectPath)) {
-      const meta = this.readProject(id)
-      rmSync(projectPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      let audioId: string | undefined
+      try { audioId = this.readProject(id).audioId } catch { /* Orphaned projects are still removable. */ }
+      removeManagedDirectoryMetadataLast(projectPath)
       if (existsSync(projectPath)) throw new Error('删除历史记录失败')
-      if (meta.audioId) this.releaseSharedAudio(meta.audioId)
-      return
+      if (audioId) this.releaseSharedAudio(audioId)
+      return { id, removed: true as const }
     }
-    if (!existsSync(pendingPath)) throw new Error('未找到该历史记录')
-    rmSync(pendingPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+    if (!existsSync(pendingPath)) return { id, removed: true as const }
+    removeManagedDirectoryMetadataLast(pendingPath)
     if (existsSync(pendingPath)) throw new Error('删除历史记录失败')
+    return { id, removed: true as const }
   }
 
   async migrateAudioLibrary(onProgress?: (progress: { current: number; total: number; projectName: string }) => void) {
@@ -413,6 +512,7 @@ export class ProjectStorage {
       onProgress?.({ current: index, total: candidates.length, projectName: candidate.meta.name })
       try {
         candidate.meta.audioId = await this.storeSharedAudioAsync(candidate.legacyPath)
+        this.audioPeaksService.schedule(candidate.meta.audioId, this.sharedAudioPath(candidate.meta.audioId))
         this.writeProject(candidate.meta)
         await rm(candidate.legacyPath, { force: true, maxRetries: 3, retryDelay: 100 })
         migrated += 1
@@ -484,17 +584,57 @@ export class ProjectStorage {
     }
   }
 
-  saveJson(id: string, type: Artifact['type'], turns: unknown) {
+  saveJson(id: string, type: Artifact['type'], payload: unknown) {
     const meta = this.readProject(id)
+    const { turns, sidecar } = normalizeProjectJsonPayload(payload)
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const folder = type === 'export' ? 'exports' : 'revisions'
     const filename = `${stamp}-${type}.json`
     const serialized = JSON.stringify(turns, null, 2)
+    ensureDirectory(join(this.projectRoot(id), folder))
     writeFileSync(join(this.projectRoot(id), folder, filename), serialized, 'utf8')
-    if (type === 'commit') writeFileSync(join(this.projectRoot(id), 'source.json'), serialized, 'utf8')
+    if (sidecar) {
+      writeFileSync(
+        join(this.projectRoot(id), folder, `${filename}.annotation-state.json`),
+        JSON.stringify(sidecar, null, 2),
+        'utf8',
+      )
+    }
+    if (type === 'commit') {
+      writeFileSync(join(this.projectRoot(id), 'source.json'), serialized, 'utf8')
+      if (sidecar) {
+        writeFileSync(
+          join(this.projectRoot(id), 'annotation-state.json'),
+          JSON.stringify(sidecar, null, 2),
+          'utf8',
+        )
+      }
+    }
     meta.artifacts.push({ id: randomUUID(), type, filename, createdAt: new Date().toISOString() })
     this.writeProject(meta)
     return { success: true, filename, path: `annotation-project:${id}` }
+  }
+
+  suggestedExportFilename(id: string) {
+    const meta = this.readProject(id)
+    const sourceName = meta.jsonFilename || `${meta.name}.json`
+    const extension = extname(sourceName)
+    return `${basename(sourceName, extension)}-annotated.json`
+  }
+
+  exportJsonAndRemove(id: string, payload: unknown, destinationPath: string) {
+    const destination = resolve(destinationPath)
+    if (extname(destination).toLowerCase() !== '.json') throw new Error('导出文件必须使用 .json 扩展名')
+    this.readProject(id)
+    const serialized = JSON.stringify(normalizeProjectJsonPayload(payload).turns, null, 2)
+    writeFileSync(destination, serialized, 'utf8')
+    try {
+      this.remove(id)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '未知错误'
+      throw new Error(`JSON 已导出到 ${destination}，但相关项目记录清理失败：${reason}`)
+    }
+    return { success: true as const, filename: basename(destination), path: destination }
   }
 
   audioPath(id: string) {
@@ -507,7 +647,10 @@ export class ProjectStorage {
   }
 
   audioPeaks(id: string) {
-    return createWavPeaks(this.audioPath(id))
+    const meta = this.readProject(id)
+    const path = this.audioPath(id)
+    const audioId = meta.audioId || hashFile(path)
+    return this.audioPeaksService.snapshot(audioId, path)
   }
 
   async downloadFromUrl(sourceUrl: string, recognize: AudioUrlRecognizer) {
@@ -566,6 +709,7 @@ export class ProjectStorage {
       failureCode = 'UNSUPPORTED_ASR_AUDIO'
       validateVolcWavFormat(audioPath)
       meta.audioId = this.storeSharedAudio(audioPath)
+      this.audioPeaksService.schedule(meta.audioId, this.sharedAudioPath(meta.audioId))
       rmSync(audioPath, { force: true })
       downloadedAudioPath = ''
 
@@ -616,7 +760,8 @@ export class ProjectStorage {
     ensureDirectory(targetRoot)
     const temporaryRoot = join(targetRoot, `.annotation-migration-${randomUUID()}`)
     ensureDirectory(temporaryRoot)
-    for (const folder of ['projects', 'pending']) {
+    const managedFolders = ['projects', 'pending', 'audio-library', 'peaks']
+    for (const folder of managedFolders) {
       const source = join(currentRoot, folder)
       if (existsSync(source)) {
         const copied = join(temporaryRoot, folder)
@@ -624,7 +769,7 @@ export class ProjectStorage {
         verifyTree(source, copied)
       }
     }
-    for (const folder of ['projects', 'pending']) {
+    for (const folder of managedFolders) {
       const copied = join(temporaryRoot, folder)
       if (!existsSync(copied)) continue
       const destination = join(targetRoot, folder)
@@ -643,7 +788,7 @@ export class ProjectStorage {
 
   removeManagedData(root: string) {
     const resolvedRoot = resolve(root)
-    for (const folder of ['projects', 'pending']) {
+    for (const folder of ['projects', 'pending', 'audio-library', 'peaks']) {
       const target = join(resolvedRoot, folder)
       if (existsSync(target)) rmSync(target, { recursive: true, force: true })
     }

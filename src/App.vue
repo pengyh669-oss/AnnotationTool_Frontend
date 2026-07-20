@@ -12,6 +12,7 @@ import {
   exportAnnotatedCorpus,
   fetchCorpusByPath,
   fetchCorpusFile,
+  fetchCorpusSidecar,
   fetchUploadHistory,
   saveCorpusDraft,
 } from '@/services/corpusApi'
@@ -22,7 +23,7 @@ import {
 } from '@/services/uploadApi'
 import type { UploadResult } from '@/services/uploadApi'
 import type { UploadHistoryItem } from '@/services/corpusApi'
-import type { ParsedCorpusTurn, RawCorpusInput } from '@/types/corpus'
+import type { CorpusSidecar, ParsedCorpusTurn, RawCorpusInput } from '@/types/corpus'
 
 type UploadedPayload = NonNullable<UploadResult['data']>
 type DesktopProjectOpenResult = Awaited<ReturnType<Window['annotationDesktop']['openProject']>>
@@ -37,9 +38,10 @@ const audioRef = ref<InstanceType<typeof AudioWaveformComponent> | null>(null)
 const jsonUploadInputRef = ref<HTMLInputElement | null>(null)
 const audioUploadInputRef = ref<HTMLInputElement | null>(null)
 const warningCount = computed(() => corpusStore.allWarnings.length)
-const dirtyCount = computed(() => corpusStore.dirtyIds.length)
+const dirtyCount = computed(() => corpusStore.pendingChangeCount)
 const corpusQuery = ref('')
 const interactionMode = ref<'play' | 'annotate'>('play')
+const audioIsPlaying = ref(false)
 const uploadHistory = ref<UploadHistoryItem[]>([])
 const sourceError = ref('')
 const exportMessage = ref('')
@@ -214,6 +216,22 @@ function clearPendingUploads() {
   uploadMessage.value = ''
 }
 
+function closeExportedDesktopProject() {
+  if (currentJsonPath.value) localStorage.removeItem(draftLocationStorageKey(currentJsonPath.value))
+  currentDesktopProjectId.value = ''
+  currentSource.value = ''
+  currentJsonPath.value = ''
+  currentAudioSource.value = ''
+  currentAudioUrl.value = ''
+  lastDraftLocation.value = null
+  draftSearchJumpTurnId.value = null
+  corpusQuery.value = ''
+  committedForExport.value = false
+  corpusStore.loadCorpus([])
+  clearPendingUploads()
+  loadedSessionKey.value += 1
+}
+
 function isJsonFile(file: File) {
   return file.name.toLowerCase().endsWith('.json')
 }
@@ -229,6 +247,21 @@ function serializeDesktopTurns() {
     text: turn.rawText,
     status: turn.status,
   }))
+}
+
+function serializeDesktopSavePayload(mode: 'draft' | 'commit') {
+  return {
+    turns: serializeDesktopTurns(),
+    sidecar: corpusStore.buildSidecar(mode),
+  }
+}
+
+function undoLastOperation() {
+  if (corpusStore.editingTurnId) {
+    corpusStore.requestUndo()
+    return
+  }
+  corpusStore.undoLast()
 }
 
 async function exportAnnotatedJson() {
@@ -249,8 +282,9 @@ async function exportAnnotatedJson() {
         'export',
         serializeDesktopTurns(),
       )
-      committedForExport.value = false
-      exportMessage.value = `已导出最新 JSON：${result.filename}`
+      if (!result.success) return
+      closeExportedDesktopProject()
+      exportMessage.value = `已导出 JSON：${result.filename}；相关项目记录已清理`
       return
     }
 
@@ -283,7 +317,7 @@ async function exportAnnotatedJson() {
 }
 
 async function saveDraftJson() {
-  if (!corpusStore.hasUnsavedChanges || !currentSource.value) return
+  if (!corpusStore.hasUnsavedChanges || corpusStore.editingHasLocalHistory || !currentSource.value) return
 
   exportMessage.value = ''
   sourceError.value = ''
@@ -292,7 +326,7 @@ async function saveDraftJson() {
       const result = await window.annotationDesktop.saveProjectJson(
         currentDesktopProjectId.value,
         'draft',
-        serializeDesktopTurns(),
+        serializeDesktopSavePayload('draft'),
       )
       if (corpusStore.lastModifiedTurnId) rememberLastDraftLocation(corpusStore.lastModifiedTurnId, result.path)
       committedForExport.value = false
@@ -300,7 +334,12 @@ async function saveDraftJson() {
       return
     }
 
-    const result = await saveCorpusDraft(currentSource.value, currentJsonPath.value, corpusStore.turns)
+    const result = await saveCorpusDraft(
+      currentSource.value,
+      currentJsonPath.value,
+      corpusStore.turns,
+      corpusStore.buildSidecar('draft'),
+    )
     if (!result.success || !result.filename) {
       sourceError.value = result.error || 'JSON draft save failed'
       return
@@ -317,7 +356,7 @@ async function saveDraftJson() {
 }
 
 async function commitJsonChanges() {
-  if (!corpusStore.hasUnsavedChanges || !currentSource.value) return
+  if (!corpusStore.hasUnsavedChanges || corpusStore.editingHasLocalHistory || !currentSource.value) return
 
   exportMessage.value = ''
   sourceError.value = ''
@@ -326,7 +365,7 @@ async function commitJsonChanges() {
       const result = await window.annotationDesktop.saveProjectJson(
         currentDesktopProjectId.value,
         'commit',
-        serializeDesktopTurns(),
+        serializeDesktopSavePayload('commit'),
       )
       currentSource.value = result.filename
       currentJsonPath.value = result.path
@@ -336,7 +375,12 @@ async function commitJsonChanges() {
       return
     }
 
-    const result = await commitCorpusChanges(currentSource.value, currentJsonPath.value, corpusStore.turns)
+    const result = await commitCorpusChanges(
+      currentSource.value,
+      currentJsonPath.value,
+      corpusStore.turns,
+      corpusStore.buildSidecar('commit'),
+    )
     if (!result.success || !result.filename) {
       sourceError.value = result.error || 'JSON commit failed'
       return
@@ -436,8 +480,9 @@ function applyLoadedCorpus(
   sourcePath = '',
   audioPath = '',
   audioFilename = '',
+  sidecar: CorpusSidecar | null = null,
 ) {
-  corpusStore.loadCorpus(data)
+  corpusStore.loadCorpus(data, sidecar)
   currentSource.value = sourceName
   currentJsonPath.value = sourcePath || `/data/${encodeURIComponent(sourceName)}`
   currentAudioUrl.value = audioPath
@@ -454,8 +499,12 @@ async function loadJsonSource(filename: string, audioPath = '', audioFilename = 
   sourceError.value = ''
 
   try {
-    const data = await fetchCorpusFile(filename)
-    applyLoadedCorpus(data, filename, `/data/${encodeURIComponent(filename)}`, audioPath, audioFilename)
+    const sourcePath = `/data/${encodeURIComponent(filename)}`
+    const [data, sidecar] = await Promise.all([
+      fetchCorpusFile(filename),
+      fetchCorpusSidecar(sourcePath),
+    ])
+    applyLoadedCorpus(data, filename, sourcePath, audioPath, audioFilename, sidecar)
     clearPendingUploads()
     showHistory.value = false
   } catch (err) {
@@ -473,14 +522,17 @@ async function loadHistorySource(item: UploadHistoryItem) {
   }
 
   try {
-    const data = await fetchCorpusByPath(item.path)
+    const [data, sidecar] = await Promise.all([
+      fetchCorpusByPath(item.path),
+      fetchCorpusSidecar(item.path),
+    ])
     const sourceName = item.variant === 'draft'
       ? item.sourceFilename || item.filename
       : item.filename
     const sourcePath = item.variant === 'draft'
       ? item.sourcePath || item.path
       : item.path
-    applyLoadedCorpus(data, sourceName, sourcePath, item.audioPath, item.audioFilename)
+    applyLoadedCorpus(data, sourceName, sourcePath, item.audioPath, item.audioFilename, sidecar)
     committedForExport.value = Boolean(item.committedAt)
     if (item.variant === 'draft') {
       restoreLastDraftLocation(item.path)
@@ -577,6 +629,7 @@ function loadDesktopProject(result: DesktopProjectOpenResult) {
     `annotation-project:${project.id}`,
     project.audioUrl || '',
     project.audioFilename || '',
+    result.sidecar ?? null,
   )
   currentDesktopProjectId.value = project.id
   pendingDesktopImportId.value = ''
@@ -891,10 +944,20 @@ async function openDesktopProject(projectId: string) {
           {{ aiGenerationBusy ? 'AI 生成中...' : 'AI 生成标注' }}
         </button>
         <button
+          v-if="interactionMode === 'annotate'"
+          class="undo-json-btn"
+          type="button"
+          :disabled="!corpusStore.canUndo && !corpusStore.editingHasLocalHistory"
+          title="撤销上一步操作；Ctrl+Z 仅撤销当前正文"
+          @click="undoLastOperation"
+        >
+          撤销
+        </button>
+        <button
           class="draft-json-btn"
           type="button"
-          :disabled="!corpusStore.hasUnsavedChanges"
-          title="保存为草稿，不修改当前原 JSON"
+          :disabled="!corpusStore.hasUnsavedChanges || corpusStore.editingHasLocalHistory"
+          :title="corpusStore.editingHasLocalHistory ? '请先保存当前文本块的标注' : '保存为草稿，不修改当前原 JSON'"
           @click="saveDraftJson"
         >
           保存为草稿
@@ -902,8 +965,8 @@ async function openDesktopProject(projectId: string) {
         <button
           class="commit-json-btn"
           type="button"
-          :disabled="!corpusStore.hasUnsavedChanges"
-          title="提交修改并替换当前原 JSON"
+          :disabled="!corpusStore.hasUnsavedChanges || corpusStore.editingHasLocalHistory"
+          :title="corpusStore.editingHasLocalHistory ? '请先保存当前文本块的标注' : '提交修改并替换当前原 JSON'"
           @click="commitJsonChanges"
         >
           提交修改
@@ -1025,6 +1088,14 @@ async function openDesktopProject(projectId: string) {
                 <span>保存标注</span>
               </div>
               <div class="shortcut-item">
+                <kbd>Ctrl + Z</kbd>
+                <span>仅撤销当前输入段的正文修改</span>
+              </div>
+              <div class="shortcut-item">
+                <kbd>Ctrl + A / X / C / V</kbd>
+                <span>当前输入段全选、剪切、复制和粘贴</span>
+              </div>
+              <div class="shortcut-item">
                 <kbd>双击</kbd>
                 <span>进入标注编辑模式</span>
               </div>
@@ -1041,6 +1112,7 @@ async function openDesktopProject(projectId: string) {
       class="media-deck"
       :audio-url="currentAudioUrl"
       :audio-name="currentAudioSourceDisplay"
+      @playback-change="audioIsPlaying = $event"
     />
     <section v-else class="media-deck media-deck-placeholder" aria-label="音频尚未加载">
       <strong>音频尚未加载</strong>
@@ -1053,6 +1125,7 @@ async function openDesktopProject(projectId: string) {
         :on-jump-to-turn="handleJumpToTurn"
         :query="corpusQuery"
         :interaction-mode="interactionMode"
+        :audio-playing="audioIsPlaying"
       />
       <aside class="side-control-panel">
         <header class="side-control-header">
@@ -1306,6 +1379,7 @@ async function openDesktopProject(projectId: string) {
 .upload-json-btn,
 .upload-audio-btn,
 .ai-generate-btn,
+.undo-json-btn,
 .draft-json-btn,
 .commit-json-btn,
 .export-json-btn {
@@ -1337,6 +1411,7 @@ async function openDesktopProject(projectId: string) {
 .upload-json-btn:hover:not(:disabled),
 .upload-audio-btn:hover:not(:disabled),
 .ai-generate-btn:hover:not(:disabled),
+.undo-json-btn:hover:not(:disabled),
 .draft-json-btn:hover:not(:disabled),
 .commit-json-btn:hover:not(:disabled),
 .export-json-btn:hover:not(:disabled) {
@@ -1365,6 +1440,7 @@ async function openDesktopProject(projectId: string) {
 .upload-json-btn:disabled,
 .upload-audio-btn:disabled,
 .ai-generate-btn:disabled,
+.undo-json-btn:disabled,
 .draft-json-btn:disabled,
 .commit-json-btn:disabled,
 .export-json-btn:disabled {
@@ -1907,6 +1983,7 @@ async function openDesktopProject(projectId: string) {
   .upload-json-btn,
   .upload-audio-btn,
   .ai-generate-btn,
+  .undo-json-btn,
   .draft-json-btn,
   .commit-json-btn,
   .export-json-btn {

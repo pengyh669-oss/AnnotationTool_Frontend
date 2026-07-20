@@ -10,8 +10,11 @@
     "backend:test": "powershell -NoProfile -Command \"& .\\.venv\\Scripts\\python.exe -m pytest backend/asr/tests\"",
     "backend:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-backend.ps1",
     "build": "vue-tsc --noEmit && electron-vite build",
+    "test:audio": "tsx --test src/main/audioPeaks.test.ts src/main/audioProtocol.test.ts src/main/storageBootstrap.test.ts",
+    "test:corpus": "tsx --tsconfig tsconfig.app.json --test src/stores/corpusStore.test.ts src/components/corpusDisplay.test.ts",
+    "verify:ffmpeg": "node scripts/verify-ffmpeg.mjs",
     "preview": "electron-vite preview",
-    "package": "npm run backend:build && npm run build && electron-builder --win nsis"
+    "package": "npm run verify:ffmpeg && npm run backend:build && npm run build && electron-builder --win nsis"
   },
   "dependencies": {
     "axios": "^1.13.2",
@@ -30,6 +33,7 @@
     "electron": "^43.1.0",
     "electron-builder": "^26.15.3",
     "electron-vite": "^5.0.0",
+    "tsx": "^4.23.1",
     "typescript": "~5.9.3",
     "vite": "^7.2.4",
     "vue-tsc": "^3.1.5"
@@ -44,6 +48,10 @@
       {
         "from": "backend/dist/annotation-asr-backend.exe",
         "to": "backend/annotation-asr-backend.exe"
+      },
+      {
+        "from": "vendor/ffmpeg",
+        "to": "ffmpeg"
       }
     ],
     "win": {

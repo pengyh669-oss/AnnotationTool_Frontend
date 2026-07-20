@@ -144,6 +144,9 @@ function parseCorpusWritePayload(chunks: Buffer[]) {
     sourceFilename: typeof body?.sourceFilename === 'string' ? body.sourceFilename : 'corpus.json',
     sourcePath: typeof body?.sourcePath === 'string' ? body.sourcePath : '',
     turns,
+    sidecar: body?.sidecar && body.sidecar.version === 1 && Array.isArray(body.sidecar.turns)
+      ? body.sidecar
+      : null,
   }
 }
 
@@ -294,7 +297,12 @@ function removeCompletedHistory(sourcePath: string, sourceFilename: string) {
   const sourceFilePath = resolvePublicJsonPath(matchedItem.path, matchedItem.filename)
   const draftFilePath = createDraftPathFromSourcePath(matchedItem.path, matchedItem.filename)
 
-  for (const filePath of new Set([sourceFilePath, draftFilePath])) {
+  for (const filePath of new Set([
+    sourceFilePath,
+    draftFilePath,
+    `${sourceFilePath}.annotation-state.json`,
+    `${draftFilePath}.annotation-state.json`,
+  ])) {
     const resolvedPath = path.resolve(filePath)
     if (
       (resolvedPath === HISTORY_UPLOAD_DIR || resolvedPath.startsWith(HISTORY_UPLOAD_DIR + path.sep)) &&
@@ -666,6 +674,10 @@ export function uploadPlugin(): Plugin {
             ensureUploadDir()
             const filename = createExportFilename(sourceFilename)
             fs.writeFileSync(path.join(UPLOAD_DIR, filename), JSON.stringify(turns, null, 2), 'utf8')
+            const sourceFilePath = resolvePublicJsonPath(sourcePath, sourceFilename)
+            const draftFilePath = createDraftPathFromSourcePath(sourcePath, sourceFilename)
+            fs.rmSync(`${sourceFilePath}.annotation-state.json`, { force: true })
+            fs.rmSync(`${draftFilePath}.annotation-state.json`, { force: true })
             const removedHistoryPaths = removeCompletedHistory(sourcePath, sourceFilename)
 
             writeJsonResponse(res, 200, {
@@ -692,7 +704,7 @@ export function uploadPlugin(): Plugin {
         })
         req.on('end', () => {
           try {
-            const { sourceFilename, sourcePath, turns } = parseCorpusWritePayload(chunks)
+            const { sourceFilename, sourcePath, turns, sidecar } = parseCorpusWritePayload(chunks)
 
             ensureUploadDir()
             const historyItem = findUploadHistoryItem(sourcePath, sourceFilename)
@@ -701,6 +713,9 @@ export function uploadPlugin(): Plugin {
               : createDraftPathFromSourcePath(sourcePath, sourceFilename)
             const filename = path.basename(draftPath)
             fs.writeFileSync(draftPath, JSON.stringify(turns, null, 2), 'utf8')
+            if (sidecar) {
+              fs.writeFileSync(`${draftPath}.annotation-state.json`, JSON.stringify(sidecar, null, 2), 'utf8')
+            }
             const publicPath = draftPath.startsWith(HISTORY_UPLOAD_DIR + path.sep)
               ? toPublicPath('/old_data/uploads/', filename)
               : toPublicPath('/data/', filename)
@@ -728,7 +743,7 @@ export function uploadPlugin(): Plugin {
         })
         req.on('end', () => {
           try {
-            const { sourceFilename, sourcePath, turns } = parseCorpusWritePayload(chunks)
+            const { sourceFilename, sourcePath, turns, sidecar } = parseCorpusWritePayload(chunks)
             const historyItem = findUploadHistoryItem(sourcePath, sourceFilename)
             const targetPath = resolvePublicJsonPath(sourcePath, sourceFilename)
             const draftPath = historyItem
@@ -737,13 +752,25 @@ export function uploadPlugin(): Plugin {
 
             ensureUploadDir()
             fs.writeFileSync(draftPath, JSON.stringify(turns, null, 2), 'utf8')
+            if (sidecar) {
+              fs.writeFileSync(`${draftPath}.annotation-state.json`, JSON.stringify(sidecar, null, 2), 'utf8')
+            }
             if (draftPath !== targetPath) {
               fs.copyFileSync(draftPath, targetPath)
+              if (sidecar) {
+                fs.copyFileSync(`${draftPath}.annotation-state.json`, `${targetPath}.annotation-state.json`)
+              }
             }
             if (historyItem) {
               const historySourcePath = resolvePublicJsonPath(historyItem.path, historyItem.filename)
               if (historySourcePath !== targetPath) {
                 fs.copyFileSync(draftPath, historySourcePath)
+                if (sidecar) {
+                  fs.copyFileSync(
+                    `${draftPath}.annotation-state.json`,
+                    `${historySourcePath}.annotation-state.json`,
+                  )
+                }
               }
             }
 

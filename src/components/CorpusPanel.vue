@@ -2,6 +2,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useCorpusStore } from '@/stores/corpusStore'
 import CorpusLine from '@/components/CorpusLine.vue'
+import { buildCorpusDisplayItems } from '@/components/corpusDisplay'
+import type { CorpusDisplayItem } from '@/components/corpusDisplay'
 import { formatTimepointCode } from '@/parsers/timeParser'
 import type { ParsedCorpusTurn } from '@/types/corpus'
 
@@ -9,13 +11,16 @@ const props = defineProps<{
   onJumpToTurn?: (turn: ParsedCorpusTurn) => void
   query: string
   interactionMode: 'play' | 'annotate'
+  audioPlaying: boolean
 }>()
 
 const corpusStore = useCorpusStore()
 const isAutoScrolling = ref(false)
 const isUserScrolling = ref(false)
 
+const AUTO_SCROLL_RESUME_DELAY_MS = 5000
 let resumeAutoScrollTimer: number | undefined
+let finishAutoScrollTimer: number | undefined
 
 const filteredTurns = computed(() => {
   const keyword = props.query.trim().toLowerCase()
@@ -62,11 +67,24 @@ const groupedTurns = computed(() => {
     })
   }
 
-  return groups
+  return groups.map(group => ({
+    ...group,
+    displayItems: buildCorpusDisplayItems(group.turns, corpusStore.editingTurnId),
+  }))
 })
 
 function isGroupActive(turns: ParsedCorpusTurn[]) {
   return turns.some(turn => turn.id === corpusStore.activeTurnId)
+}
+
+function isDisplayItemActive(item: CorpusDisplayItem) {
+  return item.turn.id === corpusStore.activeTurnId
+    || item.mergedAnnotationTurns.some(turn => turn.id === corpusStore.activeTurnId)
+}
+
+function editMergedTurn(turn: ParsedCorpusTurn) {
+  if (props.interactionMode !== 'annotate') return
+  corpusStore.setEditingTurn(turn.id)
 }
 
 function getGroupDurationLabel(group: { startTime: number | null; endTime: number | null }) {
@@ -79,6 +97,8 @@ function scrollActiveTurnIntoView(id: string) {
   if (isUserScrolling.value) return
 
   requestAnimationFrame(() => {
+    if (isUserScrolling.value) return
+
     const el = document.querySelector(`[data-turn-id="${id}"]`)
     isAutoScrolling.value = true
     el?.scrollIntoView({
@@ -86,8 +106,12 @@ function scrollActiveTurnIntoView(id: string) {
       block: 'center',
     })
 
-    window.setTimeout(() => {
+    if (finishAutoScrollTimer) {
+      window.clearTimeout(finishAutoScrollTimer)
+    }
+    finishAutoScrollTimer = window.setTimeout(() => {
       isAutoScrolling.value = false
+      finishAutoScrollTimer = undefined
     }, 700)
   })
 }
@@ -97,23 +121,45 @@ function handleJump(turn: ParsedCorpusTurn) {
   props.onJumpToTurn?.(turn)
 }
 
-function pauseAutoScroll(duration = 2500, force = false) {
+function clearResumeAutoScrollTimer() {
+  if (resumeAutoScrollTimer) {
+    window.clearTimeout(resumeAutoScrollTimer)
+    resumeAutoScrollTimer = undefined
+  }
+}
+
+function scheduleAutoScrollResume() {
+  clearResumeAutoScrollTimer()
+  if (!props.audioPlaying) return
+
+  resumeAutoScrollTimer = window.setTimeout(() => {
+    resumeAutoScrollTimer = undefined
+    if (corpusStore.editingTurnId || !props.audioPlaying) return
+
+    isUserScrolling.value = false
+    if (corpusStore.activeTurnId) {
+      scrollActiveTurnIntoView(corpusStore.activeTurnId)
+    }
+  }, AUTO_SCROLL_RESUME_DELAY_MS)
+}
+
+function pauseAutoScroll(force = false) {
   if (isAutoScrolling.value && !force) return
 
   isUserScrolling.value = true
-
-  if (resumeAutoScrollTimer) {
-    window.clearTimeout(resumeAutoScrollTimer)
-  }
-
-  resumeAutoScrollTimer = window.setTimeout(() => {
-    isUserScrolling.value = false
-  }, duration)
+  scheduleAutoScrollResume()
 }
 
-function holdAutoScrollForAnnotation() {
-  if (props.interactionMode !== 'annotate') return
-  pauseAutoScroll(3000, true)
+function handleCorpusScroll() {
+  pauseAutoScroll()
+}
+
+function handleUserWheel() {
+  pauseAutoScroll(true)
+}
+
+function holdAutoScrollForUserInteraction() {
+  pauseAutoScroll(true)
 }
 
 watch(
@@ -124,15 +170,50 @@ watch(
   },
 )
 
+watch(
+  () => corpusStore.editingTurnId,
+  (turnId, previousTurnId) => {
+    if (turnId) {
+      isUserScrolling.value = true
+      clearResumeAutoScrollTimer()
+      return
+    }
+
+    if (previousTurnId && isUserScrolling.value) {
+      scheduleAutoScrollResume()
+    }
+  },
+)
+
+watch(
+  () => props.audioPlaying,
+  playing => {
+    if (!playing) {
+      clearResumeAutoScrollTimer()
+      return
+    }
+
+    if (isUserScrolling.value && !corpusStore.editingTurnId) {
+      scheduleAutoScrollResume()
+    }
+  },
+)
+
 onUnmounted(() => {
-  if (resumeAutoScrollTimer) {
-    window.clearTimeout(resumeAutoScrollTimer)
+  clearResumeAutoScrollTimer()
+  if (finishAutoScrollTimer) {
+    window.clearTimeout(finishAutoScrollTimer)
   }
 })
 </script>
 
 <template>
-  <section class="corpus-panel" aria-label="语料列表" @scroll.passive="pauseAutoScroll">
+  <section
+    class="corpus-panel"
+    aria-label="语料列表"
+    @scroll.passive="handleCorpusScroll"
+    @wheel.passive="handleUserWheel"
+  >
     <div v-if="corpusStore.turns.length === 0" class="empty-state">
       <strong>暂无语料</strong>
       <span>请点击右上角上传，分别上传 JSON 标注文件和对应音频。</span>
@@ -157,15 +238,17 @@ onUnmounted(() => {
 
         <div class="time-group-lines">
           <CorpusLine
-            v-for="turn in group.turns"
-            :key="turn.id"
-            :turn="turn"
-            :active="turn.id === corpusStore.activeTurnId"
-            :editing="props.interactionMode === 'annotate' && turn.id === corpusStore.editingTurnId"
+            v-for="item in group.displayItems"
+            :key="item.turn.id"
+            :turn="item.turn"
+            :merged-annotation-turns="item.mergedAnnotationTurns"
+            :active="isDisplayItemActive(item)"
+            :editing="props.interactionMode === 'annotate' && item.turn.id === corpusStore.editingTurnId"
             :annotation-mode="props.interactionMode === 'annotate'"
             compact-time
             @jump="handleJump"
-            @hold-scroll="holdAutoScrollForAnnotation"
+            @hold-scroll="holdAutoScrollForUserInteraction"
+            @edit-turn="editMergedTurn"
           />
         </div>
       </article>

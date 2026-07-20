@@ -160,6 +160,8 @@ export function normalizeCorpus(
       groupId: currentGroupId,
       status,
       warnings,
+      origin: 'source',
+      committedModified: false,
     }
   })
 
