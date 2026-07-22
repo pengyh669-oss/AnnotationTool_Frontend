@@ -257,14 +257,43 @@ export class ProjectStorage {
     return root
   }
 
+  private sourceProjectsRoot(sourceType: ProjectMeta['sourceType']) {
+    const root = join(this.projectsRoot(), sourceType === 'url' ? 'llm' : 'local')
+    ensureDirectory(root)
+    return root
+  }
+
+  private projectDirectories() {
+    const seen = new Set<string>()
+    return [this.sourceProjectsRoot('local'), this.sourceProjectsRoot('url'), this.projectsRoot()]
+      .flatMap(root => readdirSync(root, { withFileTypes: true }).flatMap(entry => {
+        if (!entry.isDirectory() || seen.has(entry.name)) return []
+        try {
+          const id = safeId(entry.name)
+          seen.add(id)
+          return [{ id, root: join(root, id) }]
+        } catch {
+          return []
+        }
+      }))
+  }
+
   private pendingRoot() {
     const root = join(this.getStorageRoot(), 'pending')
     ensureDirectory(root)
     return root
   }
 
-  private projectRoot(id: string) {
-    return join(this.projectsRoot(), safeId(id))
+  private projectRoot(id: string, sourceType?: ProjectMeta['sourceType']) {
+    const projectId = safeId(id)
+    const candidates = [
+      join(this.sourceProjectsRoot('local'), projectId),
+      join(this.sourceProjectsRoot('url'), projectId),
+      join(this.projectsRoot(), projectId),
+    ]
+    const existing = candidates.find(candidate => existsSync(candidate))
+    if (existing) return existing
+    return join(sourceType ? this.sourceProjectsRoot(sourceType) : this.projectsRoot(), projectId)
   }
 
   private pendingPath(id: string) {
@@ -314,10 +343,9 @@ export class ProjectStorage {
   }
 
   private releaseSharedAudio(audioId: string) {
-    const stillReferenced = readdirSync(this.projectsRoot(), { withFileTypes: true })
-      .filter(entry => entry.isDirectory())
-      .some(entry => {
-        try { return this.readProject(entry.name).audioId === audioId } catch { return false }
+    const stillReferenced = this.projectDirectories()
+      .some(project => {
+        try { return this.readProject(project.id).audioId === audioId } catch { return false }
       })
     if (stillReferenced) return
     const path = this.sharedAudioPath(audioId)
@@ -348,7 +376,10 @@ export class ProjectStorage {
   }
 
   private readAnnotationSidecar(id: string): CorpusSidecar | null {
-    const sidecarPath = join(this.projectRoot(id), 'annotation-state.json')
+    const root = this.projectRoot(id)
+    const sidecarPath = existsSync(join(root, 'draft.json'))
+      ? join(root, 'draft.annotation-state.json')
+      : join(root, 'annotation-state.json')
     if (!existsSync(sidecarPath)) return null
     try {
       const parsed = JSON.parse(readFileSync(sidecarPath, 'utf8')) as Partial<CorpusSidecar>
@@ -360,13 +391,29 @@ export class ProjectStorage {
     }
   }
 
+  private ensureCurrentDraft(meta: ProjectMeta) {
+    const root = this.projectRoot(meta.id)
+    const draftPath = join(root, 'draft.json')
+    if (existsSync(draftPath)) return meta
+    const legacyArtifact = [...meta.artifacts].reverse().find(artifact => (
+      (artifact.type === 'draft' || artifact.type === 'commit')
+      && existsSync(join(root, 'revisions', artifact.filename))
+    ))
+    if (!legacyArtifact) return meta
+    verifiedCopy(join(root, 'revisions', legacyArtifact.filename), draftPath)
+    const legacySidecar = join(root, 'revisions', `${legacyArtifact.filename}.annotation-state.json`)
+    if (existsSync(legacySidecar)) verifiedCopy(legacySidecar, join(root, 'draft.annotation-state.json'))
+    meta.artifacts = [{ ...legacyArtifact, filename: 'draft.json' }]
+    this.writeProject(meta)
+    return meta
+  }
+
   private findReusableUrlProject(sourceUrl: string) {
     const normalizedUrl = normalizeSourceUrl(sourceUrl)
-    return readdirSync(this.projectsRoot(), { withFileTypes: true })
-      .filter(entry => entry.isDirectory())
-      .flatMap(entry => {
+    return this.projectDirectories()
+      .flatMap(project => {
         try {
-          const meta = this.readProject(entry.name)
+          const meta = this.readProject(project.id)
           if (
             meta.sourceType !== 'url'
             || meta.status !== 'ready'
@@ -383,28 +430,35 @@ export class ProjectStorage {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
   }
 
-  private createProjectFromFiles(jsonPath: string, audioPath: string, sourceType: 'local' | 'url' = 'local') {
+  private createProjectFromFiles(
+    jsonPath: string,
+    audioPath: string,
+    sourceType: 'local' | 'url' = 'local',
+    originalNames?: { jsonFilename?: string; audioFilename?: string },
+  ) {
     const corpus = JSON.parse(readFileSync(jsonPath, 'utf8')) as unknown
     const audioExtension = extname(audioPath).toLowerCase()
     if (!AUDIO_EXTENSIONS.has(audioExtension)) throw new Error('不支持该音频格式')
 
     const id = randomUUID()
-    const root = this.projectRoot(id)
+    const root = this.projectRoot(id, sourceType)
     ensureDirectory(join(root, 'revisions'))
     ensureDirectory(join(root, 'exports'))
     verifiedCopy(jsonPath, join(root, 'source.json'))
     const audioId = this.storeSharedAudio(audioPath)
     this.audioPeaksService.schedule(audioId, this.sharedAudioPath(audioId))
     const now = new Date().toISOString()
+    const jsonFilename = originalNames?.jsonFilename || basename(jsonPath)
+    const audioFilename = originalNames?.audioFilename || basename(audioPath)
     const meta: ProjectMeta = {
       id,
-      name: basename(jsonPath, extname(jsonPath)),
+      name: basename(jsonFilename, extname(jsonFilename)),
       sourceType,
       status: 'ready',
       createdAt: now,
       updatedAt: now,
-      jsonFilename: basename(jsonPath),
-      audioFilename: basename(audioPath),
+      jsonFilename,
+      audioFilename,
       audioId,
       artifacts: [],
     }
@@ -413,17 +467,15 @@ export class ProjectStorage {
   }
 
   list() {
-    const projects: ProjectDescriptor[] = readdirSync(this.projectsRoot(), { withFileTypes: true })
-      .filter(item => item.isDirectory())
-      .flatMap(item => {
+    const projects: ProjectDescriptor[] = this.projectDirectories()
+      .flatMap(project => {
         try {
-          return [this.descriptor(this.readProject(item.name))]
+          return [this.descriptor(this.readProject(project.id))]
         } catch {
           try {
-            safeId(item.name)
-            const info = statSync(join(this.projectsRoot(), item.name))
+            const info = statSync(project.root)
             return [{
-              id: item.name,
+              id: project.id,
               name: '待清理的损坏记录',
               sourceType: 'local',
               status: 'failed',
@@ -466,13 +518,16 @@ export class ProjectStorage {
   }
 
   open(id: string) {
-    const meta = this.readProject(id)
-    if (meta.status !== 'ready' || !existsSync(join(this.projectRoot(id), 'source.json'))) {
+    const meta = this.ensureCurrentDraft(this.readProject(id))
+    const root = this.projectRoot(id)
+    const sourcePath = join(root, 'source.json')
+    const draftPath = join(root, 'draft.json')
+    if (meta.status !== 'ready' || !existsSync(sourcePath)) {
       throw new Error('该项目尚未生成可用的 JSON')
     }
     return {
       project: this.descriptor(meta),
-      corpus: JSON.parse(readFileSync(join(this.projectRoot(id), 'source.json'), 'utf8')) as unknown,
+      corpus: JSON.parse(readFileSync(existsSync(draftPath) ? draftPath : sourcePath, 'utf8')) as unknown,
       sidecar: this.readAnnotationSidecar(id),
     }
   }
@@ -494,12 +549,30 @@ export class ProjectStorage {
     return { id, removed: true as const }
   }
 
+  migrateProjectSourceFolders() {
+    let migrated = 0
+    for (const entry of readdirSync(this.projectsRoot(), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      try {
+        const id = safeId(entry.name)
+        const legacyRoot = join(this.projectsRoot(), id)
+        const parsed = JSON.parse(readFileSync(join(legacyRoot, 'meta.json'), 'utf8')) as Partial<ProjectMeta>
+        const targetRoot = join(this.sourceProjectsRoot(parsed.sourceType === 'url' ? 'url' : 'local'), id)
+        if (existsSync(targetRoot)) continue
+        renameSync(legacyRoot, targetRoot)
+        migrated += 1
+      } catch {
+        // Keep unreadable legacy records in place so they remain recoverable/removable from the project list.
+      }
+    }
+    return migrated
+  }
+
   async migrateAudioLibrary(onProgress?: (progress: { current: number; total: number; projectName: string }) => void) {
-    const candidates = readdirSync(this.projectsRoot(), { withFileTypes: true })
-      .filter(entry => entry.isDirectory())
-      .flatMap(entry => {
+    const candidates = this.projectDirectories()
+      .flatMap(project => {
         try {
-          const meta = this.readProject(entry.name)
+          const meta = this.readProject(project.id)
           if (meta.audioId || !meta.audioFilename) return []
           const legacyAudio = readdirSync(this.projectRoot(meta.id)).find(name => name.startsWith('audio.'))
           return legacyAudio ? [{ meta, legacyPath: join(this.projectRoot(meta.id), legacyAudio) }] : []
@@ -527,10 +600,9 @@ export class ProjectStorage {
 
   recoverInterruptedProjects() {
     let recovered = 0
-    for (const entry of readdirSync(this.projectsRoot(), { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue
+    for (const project of this.projectDirectories()) {
       try {
-        const meta = this.readProject(entry.name)
+        const meta = this.readProject(project.id)
         if (meta.status !== 'downloading' && meta.status !== 'processing') continue
         meta.status = 'failed'
         meta.error = '上次处理被应用退出中断，请重新提交音频 URL'
@@ -567,7 +639,12 @@ export class ProjectStorage {
     const jsonPath = readdirSync(root).find(name => name.startsWith('json.'))
     const audioPath = readdirSync(root).find(name => name.startsWith('audio.'))
     if (jsonPath && audioPath) {
-      const opened = this.createProjectFromFiles(join(root, jsonPath), join(root, audioPath))
+      const opened = this.createProjectFromFiles(
+        join(root, jsonPath),
+        join(root, audioPath),
+        'local',
+        { jsonFilename: meta.jsonFilename, audioFilename: meta.audioFilename },
+      )
       rmSync(root, { recursive: true, force: true })
       return { opened }
     }
@@ -585,32 +662,34 @@ export class ProjectStorage {
   }
 
   saveJson(id: string, type: Artifact['type'], payload: unknown) {
-    const meta = this.readProject(id)
+    if (type === 'export') throw new Error('请使用导出流程保存 JSON')
+    const meta = this.ensureCurrentDraft(this.readProject(id))
     const { turns, sidecar } = normalizeProjectJsonPayload(payload)
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    const folder = type === 'export' ? 'exports' : 'revisions'
-    const filename = `${stamp}-${type}.json`
+    const root = this.projectRoot(id)
+    const filename = 'draft.json'
     const serialized = JSON.stringify(turns, null, 2)
-    ensureDirectory(join(this.projectRoot(id), folder))
-    writeFileSync(join(this.projectRoot(id), folder, filename), serialized, 'utf8')
+    const revisionsRoot = join(root, 'revisions')
+    ensureDirectory(revisionsRoot)
+    for (const entry of readdirSync(revisionsRoot, { withFileTypes: true })) {
+      if (entry.isFile()) rmSync(join(revisionsRoot, entry.name), { force: true })
+    }
+    writeFileSync(join(root, filename), serialized, 'utf8')
     if (sidecar) {
       writeFileSync(
-        join(this.projectRoot(id), folder, `${filename}.annotation-state.json`),
+        join(root, 'draft.annotation-state.json'),
         JSON.stringify(sidecar, null, 2),
         'utf8',
       )
+    } else {
+      rmSync(join(root, 'draft.annotation-state.json'), { force: true })
     }
-    if (type === 'commit') {
-      writeFileSync(join(this.projectRoot(id), 'source.json'), serialized, 'utf8')
-      if (sidecar) {
-        writeFileSync(
-          join(this.projectRoot(id), 'annotation-state.json'),
-          JSON.stringify(sidecar, null, 2),
-          'utf8',
-        )
-      }
-    }
-    meta.artifacts.push({ id: randomUUID(), type, filename, createdAt: new Date().toISOString() })
+    const currentArtifact = [...meta.artifacts].reverse().find(artifact => artifact.type === 'draft' || artifact.type === 'commit')
+    meta.artifacts = [{
+      id: currentArtifact?.id || randomUUID(),
+      type,
+      filename,
+      createdAt: new Date().toISOString(),
+    }]
     this.writeProject(meta)
     return { success: true, filename, path: `annotation-project:${id}` }
   }
@@ -622,12 +701,15 @@ export class ProjectStorage {
     return `${basename(sourceName, extension)}-annotated.json`
   }
 
-  exportJsonAndRemove(id: string, payload: unknown, destinationPath: string) {
+  exportJsonAndRemove(id: string, destinationPath: string) {
     const destination = resolve(destinationPath)
     if (extname(destination).toLowerCase() !== '.json') throw new Error('导出文件必须使用 .json 扩展名')
-    this.readProject(id)
-    const serialized = JSON.stringify(normalizeProjectJsonPayload(payload).turns, null, 2)
-    writeFileSync(destination, serialized, 'utf8')
+    const meta = this.ensureCurrentDraft(this.readProject(id))
+    const draftPath = join(this.projectRoot(id), 'draft.json')
+    if (!meta.artifacts.some(artifact => artifact.type === 'commit') || !existsSync(draftPath)) {
+      throw new Error('请先提交草稿后再导出 JSON')
+    }
+    verifiedCopy(draftPath, destination)
     try {
       this.remove(id)
     } catch (error) {
@@ -661,7 +743,7 @@ export class ProjectStorage {
 
     const normalizedSourceUrl = normalizeSourceUrl(sourceUrl)
     const id = randomUUID()
-    const root = this.projectRoot(id)
+    const root = this.projectRoot(id, 'url')
     ensureDirectory(join(root, 'revisions'))
     ensureDirectory(join(root, 'exports'))
     const now = new Date().toISOString()

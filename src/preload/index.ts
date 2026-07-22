@@ -21,7 +21,7 @@ contextBridge.exposeInMainWorld('annotationDesktop', {
     return () => ipcRenderer.removeListener('projects:audio-peaks-updated', listener)
   },
   removeProject: (id: string) => ipcRenderer.invoke('projects:remove', id),
-  saveProjectJson: (id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => ipcRenderer.invoke('projects:save-json', id, type, turns),
+  saveProjectJson: (id: string, type: 'draft' | 'commit' | 'export', payload?: unknown) => ipcRenderer.invoke('projects:save-json', id, type, payload),
   downloadAudioUrl: (audioUrl: string) => ipcRenderer.invoke('projects:download-url', audioUrl),
   openVolcengineApiKeyConsole: () => ipcRenderer.invoke('keys:open-volcengine-console'),
   listApiKeys: () => ipcRenderer.invoke('keys:list'),

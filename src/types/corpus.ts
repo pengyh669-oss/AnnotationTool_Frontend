@@ -28,6 +28,7 @@ export type UndoOperationType =
   | 'insert-block'
   | 'delete-block'
   | 'split-block'
+  | 'merge-block'
 
 export interface PersistedTurnMeta {
   stableId: string

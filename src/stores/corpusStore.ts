@@ -12,6 +12,7 @@ import { normalizeCorpus } from '@/parsers/corpusNormalizer'
 import { getAnnotationType } from '@/parsers/annotationSymbols'
 import { parseLinguisticText } from '@/parsers/linguisticParser'
 import { collectCorpusWarnings } from '@/parsers/corpusValidator'
+import { isTurnAttachedToPrevious } from '@/parsers/turnDisplay'
 
 interface PositionedTurn {
   index: number
@@ -370,9 +371,9 @@ export const useCorpusStore = defineStore('corpus', {
       return parallelTurn.id
     },
 
-    deleteUserTurn(turnId: string) {
+    deleteTurn(turnId: string) {
       const index = this.turns.findIndex(item => item.id === turnId)
-      if (index === -1 || this.turns[index].origin !== 'user-added') return false
+      if (index === -1 || this.turns.length <= 1) return false
 
       const beforeDirtyIds = [...this.dirtyIds]
       const beforeLastModifiedTurnId = this.lastModifiedTurnId
@@ -392,6 +393,54 @@ export const useCorpusStore = defineStore('corpus', {
         beforeLastModifiedTurnId,
       )
       return true
+    },
+
+    mergeTurnWithPreviousVisible(turnId: string) {
+      const currentIndex = this.turns.findIndex(item => item.id === turnId)
+      if (currentIndex <= 0) return null
+
+      let previousIndex = currentIndex - 1
+      while (
+        previousIndex > 0
+        && isTurnAttachedToPrevious(this.turns[previousIndex], this.turns[previousIndex - 1])
+      ) {
+        previousIndex -= 1
+      }
+      if (previousIndex < 0) return null
+
+      const beforeDirtyIds = [...this.dirtyIds]
+      const beforeLastModifiedTurnId = this.lastModifiedTurnId
+      const involved = this.turns
+        .slice(previousIndex, currentIndex + 1)
+        .map((turn, offset) => ({ index: previousIndex + offset, turn: cloneTurn(turn) }))
+      const previous = involved[0].turn
+      const rawParts = involved.map(item => item.turn.rawText)
+      const focusRawOffset = rawParts.slice(0, -1).join('').length
+      const speaker = previous.resolvedSpeaker ?? previous.speaker ?? null
+      const merged = editedTurn(previous, rawParts.join(''), speaker)
+      const removedIds = new Set(involved.slice(1).map(item => item.turn.id))
+
+      this.turns.splice(previousIndex, involved.length, merged)
+      this.dirtyIds = this.dirtyIds.filter(id => !removedIds.has(id) && id !== merged.id)
+      this.savingIds = this.savingIds.filter(id => !removedIds.has(id))
+      this.markDirty(merged.id)
+      this.editingTurnId = merged.id
+      this.activeTurnId = merged.id
+      this.pushUndo(
+        'merge-block',
+        merged.id,
+        involved,
+        [merged.id],
+        beforeDirtyIds,
+        beforeLastModifiedTurnId,
+      )
+      return { turnId: merged.id, focusRawOffset }
+    },
+
+    deleteUserTurn(turnId: string) {
+      const turn = this.turns.find(item => item.id === turnId)
+      if (!turn || turn.origin !== 'user-added') return false
+      return this.deleteTurn(turnId)
     },
 
     discardTurn(turnId: string) {

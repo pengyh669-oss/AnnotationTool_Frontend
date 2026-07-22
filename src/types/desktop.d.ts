@@ -61,7 +61,7 @@ declare global {
       >
       saveProjectJson: {
         (id: string, type: 'draft' | 'commit', payload: unknown): Promise<{ success: true; filename: string; path: string }>
-        (id: string, type: 'export', turns: unknown): Promise<
+        (id: string, type: 'export'): Promise<
           | { success: true; filename: string; path: string; projects: DesktopProject[] }
           | { success: false; canceled: true }
         >

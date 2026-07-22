@@ -1,7 +1,8 @@
 <!--  --><script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useCorpusStore } from '@/stores/corpusStore'
 import type { TurnEditStep } from '@/stores/corpusStore'
+import { resolveMergedTextCursor, shouldMergeOnBackspace } from '@/components/corpusEditing'
 import {
   matchAnnotationAtStart,
   getAnnotationType,
@@ -77,7 +78,7 @@ const hasProblem = computed(() => {
   return [props.turn, ...(props.mergedAnnotationTurns ?? [])]
     .some(turn => turn.status === 'problem')
 })
-const canDeleteTurn = computed(() => props.turn.origin === 'user-added')
+const canDeleteTurn = computed(() => corpusStore.turns.length > 1)
 const isTopUndoTarget = computed(() => corpusStore.lastUndoEntry?.turnId === props.turn.id)
 const canUndoHere = computed(() => localHistory.value.length > 0 || isTopUndoTarget.value)
 
@@ -497,7 +498,11 @@ function addParallelTurn(position: 'before' | 'after') {
 
 function deleteTurn() {
   if (!canDeleteTurn.value) return
-  corpusStore.deleteUserTurn(props.turn.id)
+  if (
+    props.turn.origin === 'source'
+    && !window.confirm('确定删除这个原稿文本块吗？删除后可使用“撤销”恢复。')
+  ) return
+  corpusStore.deleteTurn(props.turn.id)
 }
 
 function editMergedTurn(turn: ParsedCorpusTurn) {
@@ -511,8 +516,12 @@ function handleMergedTurnClick(turn: ParsedCorpusTurn) {
 }
 
 function deleteMergedTurn(turn: ParsedCorpusTurn) {
-  if (turn.origin !== 'user-added') return
-  corpusStore.deleteUserTurn(turn.id)
+  if (!canDeleteTurn.value) return
+  if (
+    turn.origin === 'source'
+    && !window.confirm('确定删除这个原稿纯标注行吗？删除后可使用“撤销”恢复。')
+  ) return
+  corpusStore.deleteTurn(turn.id)
 }
 
 function undoMergedTurn(turn: ParsedCorpusTurn) {
@@ -563,7 +572,76 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
-function handleTextTokenKeydown(event: KeyboardEvent, rowIndex: number, tokenIndex: number) {
+function isFirstTextToken(rowIndex: number, tokenIndex: number) {
+  for (let currentRow = 0; currentRow < draftRows.value.length; currentRow += 1) {
+    for (let currentToken = 0; currentToken < draftRows.value[currentRow].length; currentToken += 1) {
+      if (draftRows.value[currentRow][currentToken].kind !== 'text') continue
+      return currentRow === rowIndex && currentToken === tokenIndex
+    }
+  }
+  return false
+}
+
+function rawOffsetForTextToken(rowIndex: number, tokenIndex: number) {
+  let offset = 0
+  for (let currentRow = 0; currentRow < rowIndex; currentRow += 1) {
+    offset += (leadingAnnotations.value[currentRow]?.trim() ?? '').length
+    offset += draftRows.value[currentRow].reduce((length, token) => (
+      length + (token.kind === 'annotation' ? token.text.trim().length : token.text.length)
+    ), 0)
+    offset += (trailingAnnotations.value[currentRow]?.trim() ?? '').length + 1
+  }
+  offset += (leadingAnnotations.value[rowIndex]?.trim() ?? '').length
+  for (let currentToken = 0; currentToken < tokenIndex; currentToken += 1) {
+    const token = draftRows.value[rowIndex][currentToken]
+    offset += token.kind === 'annotation' ? token.text.trim().length : token.text.length
+  }
+  return offset
+}
+
+async function focusMergedText(turnId: string, rawOffset: number) {
+  await nextTick()
+  requestAnimationFrame(() => {
+    const article = Array.from(document.querySelectorAll<HTMLElement>('.corpus-line[data-turn-id]'))
+      .find(element => element.dataset.turnId === turnId)
+    if (!article) return
+    const inputs = Array.from(article.querySelectorAll<HTMLInputElement>('.text-input-token'))
+    const position = resolveMergedTextCursor(inputs.map(input => ({
+      start: Number(input.dataset.rawStart ?? 0),
+      length: input.value.length,
+    })), rawOffset)
+    if (!position) return
+    const input = inputs[position.index]
+    input.focus()
+    input.setSelectionRange(position.cursor, position.cursor)
+  })
+}
+
+async function handleTextTokenKeydown(event: KeyboardEvent, rowIndex: number, tokenIndex: number) {
+  if (event.key === 'Backspace') {
+    const input = event.target as HTMLInputElement
+    const selectionStart = input.selectionStart ?? 0
+    const selectionEnd = input.selectionEnd ?? selectionStart
+    if (!shouldMergeOnBackspace({
+      key: event.key,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      isComposing: event.isComposing,
+      selectionStart,
+      selectionEnd,
+      isFirstTextToken: isFirstTextToken(rowIndex, tokenIndex),
+    })) return
+    if (corpusStore.turns.findIndex(turn => turn.id === props.turn.id) <= 0) return
+
+    event.preventDefault()
+    flushLocalHistory()
+    const result = corpusStore.mergeTurnWithPreviousVisible(props.turn.id)
+    if (!result) return
+    await focusMergedText(result.turnId, result.focusRawOffset)
+    return
+  }
+
   if (event.key !== 'Enter' || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
 
   event.preventDefault()
@@ -705,9 +783,10 @@ async function copyTurnText() {
         撤销
       </button>
       <button
-        v-if="annotationMode && canDeleteTurn"
+        v-if="annotationMode"
         class="quick-btn quick-delete"
-        title="删除这个用户新增的文本块"
+        :disabled="!canDeleteTurn"
+        :title="canDeleteTurn ? (turn.origin === 'source' ? '删除这个原稿文本块（需要确认）' : '删除这个文本块') : '至少需要保留一个文本块'"
         @click="deleteTurn"
       >
         删除
@@ -767,6 +846,7 @@ async function copyTurnText() {
               v-model="token.text"
               class="text-input-token"
               :data-token="tokenIndex"
+              :data-raw-start="rawOffsetForTextToken(rowIndex, tokenIndex)"
               :style="{ width: tokenWidth(token.text, 4) }"
               aria-label="&#32534;&#36753;&#25991;&#26412;"
               spellcheck="false"
@@ -888,9 +968,10 @@ async function copyTurnText() {
             撤销
           </button>
           <button
-            v-if="item.turn.origin === 'user-added'"
             type="button"
             class="merged-delete"
+            :disabled="!canDeleteTurn"
+            :title="canDeleteTurn ? (item.turn.origin === 'source' ? '删除这个原稿纯标注行（需要确认）' : '删除这个纯标注行') : '至少需要保留一个文本块'"
             @click="deleteMergedTurn(item.turn)"
           >
             删除
@@ -1109,6 +1190,11 @@ async function copyTurnText() {
   border-color: rgb(121 80 242 / 30%);
   background: #f3eeff;
   color: #7950f2;
+}
+
+.merged-annotation-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .merged-annotation-actions .merged-delete:hover {
@@ -1423,6 +1509,17 @@ async function copyTurnText() {
   background: #f4ede1;
   color: #1d2430;
   border-color: rgb(36 42 54 / 20%);
+}
+
+.quick-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.quick-btn:disabled:hover {
+  border-color: rgb(36 42 54 / 10%);
+  background: #fff;
+  color: #4f5b6b;
 }
 
 .quick-btn.quick-jump:hover { background: #edf4ff; color: #2f7fd3; border-color: rgb(47 127 211 / 30%); }

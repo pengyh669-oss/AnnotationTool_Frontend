@@ -34,6 +34,7 @@ const CorpusPanel = defineAsyncComponent(() => import('@/components/CorpusPanel.
 const PersonalCenter = defineAsyncComponent(() => import('@/components/PersonalCenter.vue'))
 
 const corpusStore = useCorpusStore()
+const isDesktopApp = Boolean(window.annotationDesktop)
 const audioRef = ref<InstanceType<typeof AudioWaveformComponent> | null>(null)
 const jsonUploadInputRef = ref<HTMLInputElement | null>(null)
 const audioUploadInputRef = ref<HTMLInputElement | null>(null)
@@ -276,11 +277,14 @@ async function exportAnnotatedJson() {
   exportMessage.value = ''
   sourceError.value = ''
   try {
-    if (currentDesktopProjectId.value && window.annotationDesktop) {
+    if (window.annotationDesktop) {
+      if (!currentDesktopProjectId.value) {
+        sourceError.value = '当前数据未关联桌面项目，请从个人中心重新打开项目后再导出'
+        return
+      }
       const result = await window.annotationDesktop.saveProjectJson(
         currentDesktopProjectId.value,
         'export',
-        serializeDesktopTurns(),
       )
       if (!result.success) return
       closeExportedDesktopProject()
@@ -322,7 +326,11 @@ async function saveDraftJson() {
   exportMessage.value = ''
   sourceError.value = ''
   try {
-    if (currentDesktopProjectId.value && window.annotationDesktop) {
+    if (window.annotationDesktop) {
+      if (!currentDesktopProjectId.value) {
+        sourceError.value = '当前数据未关联桌面项目，请从个人中心重新打开项目后再保存草稿'
+        return
+      }
       const result = await window.annotationDesktop.saveProjectJson(
         currentDesktopProjectId.value,
         'draft',
@@ -361,7 +369,11 @@ async function commitJsonChanges() {
   exportMessage.value = ''
   sourceError.value = ''
   try {
-    if (currentDesktopProjectId.value && window.annotationDesktop) {
+    if (window.annotationDesktop) {
+      if (!currentDesktopProjectId.value) {
+        sourceError.value = '当前数据未关联桌面项目，请从个人中心重新打开项目后再提交修改'
+        return
+      }
       const result = await window.annotationDesktop.saveProjectJson(
         currentDesktopProjectId.value,
         'commit',
@@ -471,6 +483,10 @@ function insertAnnotationSymbol(symbol: string) {
 }
 
 async function refreshUploadHistory() {
+  if (window.annotationDesktop) {
+    uploadHistory.value = []
+    return
+  }
   uploadHistory.value = await fetchUploadHistory()
 }
 
@@ -481,6 +497,7 @@ function applyLoadedCorpus(
   audioPath = '',
   audioFilename = '',
   sidecar: CorpusSidecar | null = null,
+  desktopProjectId = '',
 ) {
   corpusStore.loadCorpus(data, sidecar)
   currentSource.value = sourceName
@@ -490,6 +507,7 @@ function applyLoadedCorpus(
   corpusQuery.value = ''
   draftSearchJumpTurnId.value = null
   committedForExport.value = false
+  currentDesktopProjectId.value = desktopProjectId
   corpusStore.activeTurnId = corpusStore.turns[0]?.id ?? null
   restoreLastDraftLocation(currentJsonPath.value)
   loadedSessionKey.value += 1
@@ -578,15 +596,6 @@ async function tryLoadUploadedPair() {
     return
   }
 
-  if (window.annotationDesktop) {
-    try {
-      const project = await window.annotationDesktop.capturePublicProject(jsonPayload.jsonFile, audioPayload.audioFile)
-      currentDesktopProjectId.value = project.id
-    } catch {
-      // Keep the existing upload flow usable if the local archive cannot be created.
-    }
-  }
-
   uploadMessage.value = 'JSON 和音频已上传，正在加载...'
   await loadJsonSource(jsonPayload.jsonFile, audioPayload.audioPath, audioPayload.audioFile)
   await refreshUploadHistory()
@@ -630,8 +639,9 @@ function loadDesktopProject(result: DesktopProjectOpenResult) {
     project.audioUrl || '',
     project.audioFilename || '',
     result.sidecar ?? null,
+    project.id,
   )
-  currentDesktopProjectId.value = project.id
+  committedForExport.value = project.artifacts.some(artifact => artifact.type === 'commit')
   pendingDesktopImportId.value = ''
   clearPendingUploads()
 }
@@ -827,6 +837,11 @@ async function generateAnnotationFromUrl() {
 }
 
 async function toggleHistory() {
+  if (window.annotationDesktop) {
+    showHistory.value = false
+    showPersonalCenter.value = true
+    return
+  }
   showHistory.value = !showHistory.value
   if (showHistory.value) {
     await refreshUploadHistory()
@@ -897,15 +912,17 @@ async function openDesktopProject(projectId: string) {
           ?
         </button>
         <button
+          v-if="isDesktopApp"
           class="personal-center-btn"
           type="button"
-          title="个人中心"
+          title="个人中心与项目历史"
           @click="showPersonalCenter = true"
         >
           个人中心
         </button>
 
         <button
+          v-if="!isDesktopApp"
           class="history-toggle-btn"
           type="button"
           :class="{ active: showHistory }"

@@ -1,7 +1,8 @@
 {
   "name": "annotationtool-frontend",
+  "productName": "语料标注工具-测试版",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "main": "./out/main/index.js",
   "scripts": {
@@ -39,6 +40,7 @@
     "vue-tsc": "^3.1.5"
   },
   "build": {
+    "artifactName": "${productName}-安装程序-${version}.${ext}",
     "asar": true,
     "files": [
       "out/**/*",

@@ -197,8 +197,8 @@ function registerIpc() {
       }
     }
   })
-  ipcMain.handle('projects:save-json', async (_event, id: string, type: 'draft' | 'commit' | 'export', turns: unknown) => {
-    if (type !== 'export') return projectStorage.saveJson(id, type, turns)
+  ipcMain.handle('projects:save-json', async (_event, id: string, type: 'draft' | 'commit' | 'export', payload?: unknown) => {
+    if (type !== 'export') return projectStorage.saveJson(id, type, payload)
     const options = {
       title: '导出标注 JSON',
       defaultPath: join(app.getPath('documents'), projectStorage.suggestedExportFilename(id)),
@@ -209,7 +209,7 @@ function registerIpc() {
       ? await dialog.showSaveDialog(mainWindow, options)
       : await dialog.showSaveDialog(options)
     if (result.canceled || !result.filePath) return { success: false as const, canceled: true as const }
-    return { ...projectStorage.exportJsonAndRemove(id, turns, result.filePath), projects: projectStorage.list() }
+    return { ...projectStorage.exportJsonAndRemove(id, result.filePath), projects: projectStorage.list() }
   })
   ipcMain.handle('projects:download-url', (_event, audioUrl: string) => projectStorage.downloadFromUrl(
     audioUrl,
@@ -349,6 +349,9 @@ app.whenReady().then(() => {
   createWindow()
   setImmediate(() => {
     void (async () => {
+      updateStartupStatus({ phase: 'migrating', current: 0, total: 0, message: '正在整理本地与 LLM 项目目录…' })
+      const migratedProjects = projectStorage.migrateProjectSourceFolders()
+      if (migratedProjects) console.info(`[storage] 已按来源整理 ${migratedProjects} 个项目目录`)
       updateStartupStatus({ phase: 'migrating', current: 0, total: 0, message: '正在检查共享音频库…' })
       const migratedAudio = await projectStorage.migrateAudioLibrary(progress => {
         updateStartupStatus({
