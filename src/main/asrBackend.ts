@@ -16,7 +16,20 @@ type BackendResponse = {
   status?: string
   count?: number
   annotations?: unknown
+  engine?: unknown
+  duration?: unknown
+  sample_rate?: unknown
+  channels?: unknown
+  peaks?: unknown
   detail?: unknown
+}
+
+export type PraatWaveformResult = {
+  engine: 'praat'
+  duration: number
+  sampleRate: number
+  channels: number
+  peaks: number[][]
 }
 
 export class AsrBackendError extends Error {
@@ -60,6 +73,37 @@ function validateAnnotations(value: unknown): AsrAnnotationLine[] {
   return annotations
 }
 
+function validatePraatWaveform(payload: BackendResponse): PraatWaveformResult {
+  const duration = Number(payload.duration)
+  const sampleRate = Number(payload.sample_rate)
+  const channels = Number(payload.channels)
+  if (
+    payload.engine !== 'praat'
+    || !Number.isFinite(duration)
+    || duration <= 0
+    || !Number.isFinite(sampleRate)
+    || sampleRate <= 0
+    || !Number.isInteger(channels)
+    || channels <= 0
+    || !Array.isArray(payload.peaks)
+    || payload.peaks.length !== channels
+    || payload.peaks.some(channel => (
+      !Array.isArray(channel)
+      || channel.length === 0
+      || channel.some(value => typeof value !== 'number' || !Number.isFinite(value))
+    ))
+  ) {
+    throw new AsrBackendError('PRAAT_RESULT_INVALID', 'Praat 后端返回了无效的波形数据')
+  }
+  return {
+    engine: 'praat',
+    duration,
+    sampleRate,
+    channels,
+    peaks: payload.peaks as number[][],
+  }
+}
+
 export class AsrBackend {
   private child: ChildProcess | null = null
   private startPromise: Promise<void> | null = null
@@ -99,7 +143,13 @@ export class AsrBackend {
     this.stderrTail = []
     this.child = spawn(executable, args, {
       cwd: app.isPackaged ? process.resourcesPath : process.cwd(),
-      env: { ...process.env, ANNOTATION_ASR_BACKEND_TOKEN: this.token },
+      env: {
+        ...process.env,
+        ANNOTATION_ASR_BACKEND_TOKEN: this.token,
+        ANNOTATION_FFMPEG_PATH: app.isPackaged
+          ? join(process.resourcesPath, 'ffmpeg', 'ffmpeg.exe')
+          : resolve(process.cwd(), 'vendor', 'ffmpeg', 'ffmpeg.exe'),
+      },
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -175,6 +225,40 @@ export class AsrBackend {
       throw new AsrBackendError(code, detail)
     }
     return validateAnnotations(payload.annotations)
+  }
+
+  async generatePraatWaveform(audioPath: string) {
+    await this.start()
+    let response: Response
+    try {
+      response = await fetch(`http://127.0.0.1:${this.port}/audio/praat-waveform`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Annotation-Backend-Token': this.token,
+        },
+        body: JSON.stringify({ audio_path: audioPath }),
+        signal: AbortSignal.timeout(31 * 60 * 1_000),
+      })
+    } catch (error) {
+      throw new AsrBackendError(
+        'PRAAT_BACKEND_UNAVAILABLE',
+        `无法连接 Praat 波形服务：${error instanceof Error ? error.message : '未知错误'}`,
+      )
+    }
+
+    const rawBody = await response.text()
+    let payload: BackendResponse = {}
+    try {
+      payload = rawBody ? JSON.parse(rawBody) as BackendResponse : {}
+    } catch {
+      throw new AsrBackendError('PRAAT_RESULT_INVALID', 'Praat 后端返回了无法解析的数据')
+    }
+    if (!response.ok) {
+      const detail = typeof payload.detail === 'string' ? payload.detail : `HTTP ${response.status}`
+      throw new AsrBackendError('PRAAT_WAVEFORM_FAILED', detail)
+    }
+    return validatePraatWaveform(payload)
   }
 
   stop() {

@@ -58,7 +58,8 @@ export async function fetchUploadHistory(): Promise<UploadHistoryItem[]> {
 export interface AudioPeaksResult {
   audioId?: string
   state: 'processing' | 'ready' | 'failed'
-  quality: 'none' | 'coarse' | 'final'
+  quality: 'none' | 'final'
+  engine?: 'praat'
   duration?: number
   peaks?: number[][]
   error?: string
@@ -68,14 +69,26 @@ export async function fetchAudioPeaks(audioPath: string): Promise<AudioPeaksResu
   if (audioPath.startsWith('annotation-audio://') && window.annotationDesktop?.getProjectAudioPeaks) {
     return window.annotationDesktop.getProjectAudioPeaks(audioPath)
   }
-  const response = await axios.get<{ success: boolean; duration?: number; peaks?: number[][]; error?: string }>('/api/audio/peaks', {
+  const response = await axios.get<{
+    success: boolean
+    engine?: 'praat'
+    duration?: number
+    peaks?: number[][]
+    error?: string
+  }>('/api/audio/peaks', {
     params: {
       path: audioPath,
       t: Date.now(),
     },
   })
-  return response.data.success
-    ? { state: 'ready', quality: 'final', duration: response.data.duration, peaks: response.data.peaks }
+  return response.data.success && response.data.engine === 'praat'
+    ? {
+        state: 'ready',
+        quality: 'final',
+        engine: 'praat',
+        duration: response.data.duration,
+        peaks: response.data.peaks,
+      }
     : { state: 'failed', quality: 'none', error: response.data.error }
 }
 

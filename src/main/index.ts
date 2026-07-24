@@ -52,19 +52,12 @@ function writeSettings(values: Record<string, string | undefined>) {
   loadEnv({ path: configPath(), override: true, quiet: true })
 }
 
-function audioToolPaths() {
-  const root = app.isPackaged
-    ? join(process.resourcesPath, 'ffmpeg')
-    : resolve(process.cwd(), 'vendor', 'ffmpeg')
-  return {
-    ffmpeg: join(root, 'ffmpeg.exe'),
-    ffprobe: join(root, 'ffprobe.exe'),
-  }
-}
-
-const audioPeaksService = new AudioPeaksService(() => readSettings().storageRoot, audioToolPaths)
-const projectStorage = new ProjectStorage(() => readSettings().storageRoot, audioPeaksService)
 const asrBackend = new AsrBackend()
+const audioPeaksService = new AudioPeaksService(
+  () => readSettings().storageRoot,
+  audioPath => asrBackend.generatePraatWaveform(audioPath),
+)
+const projectStorage = new ProjectStorage(() => readSettings().storageRoot, audioPeaksService)
 let mainWindow: BrowserWindow | null = null
 let splashWindow: BrowserWindow | null = null
 let startupStatus: StartupStatus = {

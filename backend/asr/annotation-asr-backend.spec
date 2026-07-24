@@ -3,7 +3,11 @@
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 
-hiddenimports = collect_submodules("uvicorn") + collect_submodules("fastapi")
+hiddenimports = (
+    collect_submodules("uvicorn")
+    + collect_submodules("fastapi")
+    + collect_submodules("parselmouth")
+)
 datas = collect_data_files("certifi")
 
 a = Analysis(

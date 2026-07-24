@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { spawn } from 'node:child_process'
 import type { Plugin, ViteDevServer } from 'vite'
 import busboy from 'busboy'
 
@@ -16,11 +17,11 @@ const AUDIO_HISTORY_FILE = path.resolve(OLD_AUDIO_DIR, 'history.json')
 
 const AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.m4a', '.aac', '.ogg', '.flac', '.webm'])
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
-const WAV_PEAKS_PER_SECOND = 4
-const WAV_MIN_PEAKS = 800
-const WAV_MAX_PEAKS = 8000
-const WAV_SAMPLES_PER_BUCKET = 24
-const wavPeakCache = new Map<string, { modifiedAt: number; size: number; result: { duration: number; peaks: number[][] } }>()
+const praatPeakCache = new Map<string, {
+  modifiedAt: number
+  size: number
+  result: { engine: 'praat'; duration: number; peaks: number[][] }
+}>()
 
 type SavedUpload = {
   savedFiles: string[]
@@ -342,102 +343,67 @@ function resolvePublicAudioPath(publicAudioPath: string) {
   throw new Error('Invalid audio path')
 }
 
-function readWavSample(buffer: Buffer, offset: number, audioFormat: number, bitsPerSample: number) {
-  if (audioFormat === 1) {
-    if (bitsPerSample === 8) return (buffer.readUInt8(offset) - 128) / 128
-    if (bitsPerSample === 16) return buffer.readInt16LE(offset) / 32768
-    if (bitsPerSample === 24) return (buffer.readIntLE(offset, 3)) / 8388608
-    if (bitsPerSample === 32) return buffer.readInt32LE(offset) / 2147483648
-  }
-
-  if (audioFormat === 3 && bitsPerSample === 32) {
-    return buffer.readFloatLE(offset)
-  }
-
-  throw new Error('Unsupported WAV format')
-}
-
-function createWavPeaks(filePath: string) {
+function createPraatPeaks(filePath: string) {
   const stat = fs.statSync(filePath)
-  const cached = wavPeakCache.get(filePath)
+  const cached = praatPeakCache.get(filePath)
   if (cached && cached.modifiedAt === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result
+    return Promise.resolve(cached.result)
   }
 
-  const buffer = fs.readFileSync(filePath)
-
-  if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') {
-    throw new Error('Only WAV peak generation is supported')
+  const pythonPath = path.resolve(PROJECT_ROOT, '.venv/Scripts/python.exe')
+  const scriptPath = path.resolve(PROJECT_ROOT, 'backend/asr/praat_waveform.py')
+  const ffmpegPath = path.resolve(PROJECT_ROOT, 'vendor/ffmpeg/ffmpeg.exe')
+  if (!fs.existsSync(pythonPath)) {
+    return Promise.reject(new Error('尚未安装 Praat 波形后端，请先运行 npm run backend:setup'))
   }
 
-  let audioFormat = 0
-  let channels = 0
-  let sampleRate = 0
-  let byteRate = 0
-  let blockAlign = 0
-  let bitsPerSample = 0
-  let dataOffset = 0
-  let dataSize = 0
-  let offset = 12
-
-  while (offset + 8 <= buffer.length) {
-    const chunkId = buffer.toString('ascii', offset, offset + 4)
-    const chunkSize = buffer.readUInt32LE(offset + 4)
-    const chunkStart = offset + 8
-
-    if (chunkId === 'fmt ') {
-      audioFormat = buffer.readUInt16LE(chunkStart)
-      channels = buffer.readUInt16LE(chunkStart + 2)
-      sampleRate = buffer.readUInt32LE(chunkStart + 4)
-      byteRate = buffer.readUInt32LE(chunkStart + 8)
-      blockAlign = buffer.readUInt16LE(chunkStart + 12)
-      bitsPerSample = buffer.readUInt16LE(chunkStart + 14)
-    } else if (chunkId === 'data') {
-      dataOffset = chunkStart
-      dataSize = chunkSize
-    }
-
-    offset = chunkStart + chunkSize + (chunkSize % 2)
-  }
-
-  if (!channels || !sampleRate || !byteRate || !blockAlign || !bitsPerSample || !dataOffset || !dataSize) {
-    throw new Error('Invalid WAV file')
-  }
-
-  const totalFrames = Math.floor(dataSize / blockAlign)
-  const duration = dataSize / byteRate
-  const bytesPerSample = bitsPerSample / 8
-  // The waveform is only 62px high.  A few peaks per second is visually
-  // indistinguishable from the old 12 peaks/sec setting, but is much faster
-  // to calculate and substantially smaller to transfer to the renderer.
-  const peakLength = Math.min(WAV_MAX_PEAKS, Math.max(WAV_MIN_PEAKS, Math.ceil(duration * WAV_PEAKS_PER_SECOND)))
-  const peaks = Array.from({ length: channels }, () => new Array<number>(peakLength).fill(0))
-
-  for (let index = 0; index < peakLength; index += 1) {
-    const startFrame = Math.floor((index * totalFrames) / peakLength)
-    const endFrame = Math.max(startFrame + 1, Math.floor(((index + 1) * totalFrames) / peakLength))
-    const step = Math.max(1, Math.floor((endFrame - startFrame) / WAV_SAMPLES_PER_BUCKET))
-
-    for (let channel = 0; channel < channels; channel += 1) {
-      let selectedSample = 0
-
-      for (let frame = startFrame; frame < endFrame; frame += step) {
-        const sampleOffset = dataOffset + frame * blockAlign + channel * bytesPerSample
-        if (sampleOffset + bytesPerSample > buffer.length) break
-
-        const sample = readWavSample(buffer, sampleOffset, audioFormat, bitsPerSample)
-        if (Math.abs(sample) > Math.abs(selectedSample)) {
-          selectedSample = sample
-        }
+  return new Promise<{ engine: 'praat'; duration: number; peaks: number[][] }>((resolve, reject) => {
+    const child = spawn(
+      pythonPath,
+      [scriptPath, filePath, '--ffmpeg', ffmpegPath],
+      { cwd: PROJECT_ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { if (stderr.length < 16_000) stderr += chunk })
+    child.once('error', reject)
+    child.once('close', code => {
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || `Praat 波形进程退出，代码：${code}`))
+        return
       }
-
-      peaks[channel][index] = Math.max(-1, Math.min(1, Math.round(selectedSample * 10000) / 10000))
-    }
-  }
-
-  const result = { duration, peaks }
-  wavPeakCache.set(filePath, { modifiedAt: stat.mtimeMs, size: stat.size, result })
-  return result
+      try {
+        const parsed = JSON.parse(stdout) as {
+          engine?: unknown
+          duration?: unknown
+          peaks?: unknown
+        }
+        if (
+          parsed.engine !== 'praat'
+          || typeof parsed.duration !== 'number'
+          || !Number.isFinite(parsed.duration)
+          || parsed.duration <= 0
+          || !Array.isArray(parsed.peaks)
+          || !parsed.peaks.length
+          || parsed.peaks.some(channel => !Array.isArray(channel) || !channel.length)
+        ) {
+          throw new Error('Praat 返回了无效的波形数据')
+        }
+        const result = {
+          engine: 'praat' as const,
+          duration: parsed.duration,
+          peaks: parsed.peaks as number[][],
+        }
+        praatPeakCache.set(filePath, { modifiedAt: stat.mtimeMs, size: stat.size, result })
+        resolve(result)
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error('无法解析 Praat 波形数据'))
+      }
+    })
+  })
 }
 
 function rememberHistoryPair(jsonUpload: SavedUploadFile, audioUpload: SavedUploadFile) {
@@ -627,7 +593,7 @@ export function uploadPlugin(): Plugin {
         writeJsonResponse(res, 200, getDisplayUploadHistory())
       })
 
-      server.middlewares.use('/api/audio/peaks', (req, res, next) => {
+      server.middlewares.use('/api/audio/peaks', async (req, res, next) => {
         if (req.method !== 'GET') return next()
 
         try {
@@ -639,10 +605,11 @@ export function uploadPlugin(): Plugin {
             throw new Error('Audio file not found')
           }
 
-          const result = createWavPeaks(audioPath)
+          const result = await createPraatPeaks(audioPath)
 
           writeJsonResponse(res, 200, {
             success: true,
+            engine: result.engine,
             duration: result.duration,
             peaks: result.peaks,
           })

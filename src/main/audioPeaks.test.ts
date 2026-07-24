@@ -3,9 +3,8 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { spawnSync } from 'node:child_process'
-import { AudioPeaksService, createSparseWavPeaks, readWavInfo, type AudioPeaksSnapshot } from './audioPeaks'
+import { join } from 'node:path'
+import { AudioPeaksService, type AudioPeaksSnapshot } from './audioPeaks'
 import { ProjectStorage } from './projectStorage'
 
 function createPcmWav(path: string, durationSeconds = 1, sampleRate = 8000) {
@@ -40,77 +39,50 @@ function audioId(path: string) {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
 }
 
-function toolPaths() {
+async function praatGenerator() {
   return {
-    ffmpeg: resolve('vendor/ffmpeg/ffmpeg.exe'),
-    ffprobe: resolve('vendor/ffmpeg/ffprobe.exe'),
+    engine: 'praat' as const,
+    duration: 1,
+    sampleRate: 8000,
+    channels: 2,
+    peaks: [
+      Array.from({ length: 800 }, (_, index) => Math.abs(Math.sin(index / 12))),
+      Array.from({ length: 800 }, (_, index) => Math.abs(Math.cos(index / 12))),
+    ],
   }
 }
 
 async function waitForFinal(service: AudioPeaksService, id: string, path: string) {
-  const update = new Promise<AudioPeaksSnapshot>((resolveUpdate, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`等待波形超时：${path}`)), 30_000)
-    service.on('updated', (updatedId: string, snapshot: AudioPeaksSnapshot) => {
-      if (updatedId !== id) return
-      clearTimeout(timeout)
-      resolveUpdate(snapshot)
-    })
-  })
-  const initial = await service.snapshot(id, path)
-  return initial.state === 'ready' ? initial : update
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const snapshot: AudioPeaksSnapshot = await service.snapshot(id, path)
+    if (snapshot.state !== 'processing') return snapshot
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 10))
+  }
+  throw new Error(`等待波形超时：${path}`)
 }
 
-test('readWavInfo and sparse peaks read a bounded coarse waveform', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'annotation-peaks-wav-'))
-  const wav = join(root, 'sample.wav')
-  createPcmWav(wav)
-  try {
-    const info = readWavInfo(wav)
-    assert.equal(info.channels, 2)
-    assert.equal(info.sampleRate, 8000)
-    const result = await createSparseWavPeaks(wav)
-    assert.equal(result.duration, 1)
-    assert.equal(result.peaks.length, 2)
-    assert.equal(result.peaks[0].length, 256)
-    assert.ok(result.peaks[0].some(value => value > 0))
-    assert.ok(result.peaks[1].some(value => value < 0))
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('AudioPeaksService generates and reuses final WAV, MP3, M4A and FLAC caches', async () => {
+test('AudioPeaksService generates and reuses a Praat waveform cache', async () => {
   const root = mkdtempSync(join(tmpdir(), 'annotation-peaks-service-'))
   const storage = join(root, 'storage')
   const wav = join(root, 'sample.wav')
   createPcmWav(wav)
-  const tools = toolPaths()
-  const formats = ['wav', 'mp3', 'm4a', 'flac'] as const
-  const paths: string[] = [wav]
 
-  for (const format of formats.slice(1)) {
-    const output = join(root, `sample.${format}`)
-    const converted = spawnSync(tools.ffmpeg, ['-v', 'error', '-y', '-i', wav, output], { windowsHide: true })
-    assert.equal(converted.status, 0, converted.stderr?.toString())
-    paths.push(output)
-  }
-
-  const service = new AudioPeaksService(() => storage, () => tools)
+  const service = new AudioPeaksService(() => storage, praatGenerator)
   try {
-    for (const path of paths) {
-      const id = audioId(path)
-      const result = await waitForFinal(service, id, path)
-      assert.equal(result.state, 'ready', result.error)
-      assert.equal(result.quality, 'final')
-      assert.ok(result.duration && result.duration > 0)
-      assert.ok(result.peaks?.length)
-      assert.ok(result.peaks?.[0].some(value => value !== 0))
-      assert.ok(existsSync(join(storage, 'peaks', `${id}.json`)))
+    const id = audioId(wav)
+    const result = await waitForFinal(service, id, wav)
+    assert.equal(result.state, 'ready', result.error)
+    assert.equal(result.quality, 'final')
+    assert.equal(result.engine, 'praat')
+    assert.ok(result.duration && result.duration > 0)
+    assert.ok(result.peaks?.[0].some(value => value !== 0))
+    assert.ok(existsSync(join(storage, 'peaks', `${id}.json`)))
 
-      const cached = await service.snapshot(id, path)
-      assert.equal(cached.state, 'ready')
-      assert.equal(cached.quality, 'final')
-    }
+    const cached = await service.snapshot(id, wav)
+    assert.equal(cached.state, 'ready')
+    assert.equal(cached.quality, 'final')
+    assert.equal(cached.engine, 'praat')
   } finally {
     service.shutdown()
     rmSync(root, { recursive: true, force: true })
@@ -122,7 +94,7 @@ test('AudioPeaksService removes a cached waveform with its last audio reference'
   const wav = join(root, 'sample.wav')
   createPcmWav(wav)
   const id = audioId(wav)
-  const service = new AudioPeaksService(() => join(root, 'storage'), toolPaths)
+  const service = new AudioPeaksService(() => join(root, 'storage'), praatGenerator)
   try {
     const result = await waitForFinal(service, id, wav)
     assert.equal(result.state, 'ready')
@@ -142,7 +114,7 @@ test('project storage migration keeps projects, shared audio and peaks together'
   const json = join(root, 'sample.json')
   createPcmWav(wav)
   writeFileSync(json, JSON.stringify([{ time: '0:00-0:01', speaker: 'P', text: 'test' }]), 'utf8')
-  const service = new AudioPeaksService(() => storageRoot, toolPaths)
+  const service = new AudioPeaksService(() => storageRoot, praatGenerator)
   const projects = new ProjectStorage(() => storageRoot, service)
 
   try {
@@ -179,7 +151,7 @@ test('orphaned project directories remain visible and can be removed idempotentl
   mkdirSync(join(orphanRoot, 'exports'), { recursive: true })
   mkdirSync(join(orphanRoot, 'revisions'), { recursive: true })
   writeFileSync(join(orphanRoot, 'exports', 'partial.json'), '{}', 'utf8')
-  const service = new AudioPeaksService(() => storage, toolPaths)
+  const service = new AudioPeaksService(() => storage, praatGenerator)
   const projects = new ProjectStorage(() => storage, service)
 
   try {
@@ -208,7 +180,7 @@ test('desktop JSON export removes its project but retains audio referenced by an
   writeFileSync(firstJson, JSON.stringify([{ time: '0:00-0:01', speaker: 'P', text: 'first' }]), 'utf8')
   writeFileSync(secondJson, JSON.stringify([{ time: '0:00-0:01', speaker: 'P', text: 'second' }]), 'utf8')
   mkdirSync(destinationRoot, { recursive: true })
-  const service = new AudioPeaksService(() => storage, toolPaths)
+  const service = new AudioPeaksService(() => storage, praatGenerator)
   const projects = new ProjectStorage(() => storage, service)
 
   try {
@@ -248,7 +220,7 @@ test('desktop project commit persists annotation sidecar without polluting sourc
   const json = join(root, 'sample.json')
   createPcmWav(wav)
   writeFileSync(json, JSON.stringify([{ time: '0:00-0:01', speaker: 'P', text: 'source' }]), 'utf8')
-  const service = new AudioPeaksService(() => storage, toolPaths)
+  const service = new AudioPeaksService(() => storage, praatGenerator)
   const projects = new ProjectStorage(() => storage, service)
 
   try {
@@ -299,7 +271,7 @@ test('local uploads and LLM results share one history while using separate sourc
   createPcmWav(localWav)
   createPcmWav(remoteWav, 1, 44_100)
   writeFileSync(localJson, JSON.stringify([{ time: '0:00-0:01', speaker: 'P', text: 'local' }]), 'utf8')
-  const service = new AudioPeaksService(() => storage, toolPaths)
+  const service = new AudioPeaksService(() => storage, praatGenerator)
   const projects = new ProjectStorage(() => storage, service)
   const originalFetch = globalThis.fetch
 
@@ -311,6 +283,7 @@ test('local uploads and LLM results share one history while using separate sourc
     assert.equal(local.project.jsonFilename, 'local.json')
     assert.equal(local.project.audioFilename, 'local.wav')
     assert.equal(existsSync(join(storage, 'projects', 'local', local.project.id, 'source.json')), true)
+    assert.equal((await waitForFinal(service, local.project.audioId!, projects.audioPath(local.project.id))).engine, 'praat')
 
     globalThis.fetch = async () => new Response(readFileSync(remoteWav), {
       status: 200,
@@ -322,6 +295,7 @@ test('local uploads and LLM results share one history while using separate sourc
     )
     assert.equal(llm.success, true)
     assert.equal(existsSync(join(storage, 'projects', 'llm', llm.project.id, 'source.json')), true)
+    assert.equal((await waitForFinal(service, llm.project.audioId!, projects.audioPath(llm.project.id))).engine, 'praat')
 
     const history = projects.list()
     assert.equal(history.find(project => project.id === local.project.id)?.sourceType, 'local')
@@ -351,7 +325,7 @@ test('legacy flat project folders are reorganized by source without losing histo
     artifacts: [],
   }), 'utf8')
   writeFileSync(join(legacyRoot, 'source.json'), '[]', 'utf8')
-  const service = new AudioPeaksService(() => storage, toolPaths)
+  const service = new AudioPeaksService(() => storage, praatGenerator)
   const projects = new ProjectStorage(() => storage, service)
 
   try {

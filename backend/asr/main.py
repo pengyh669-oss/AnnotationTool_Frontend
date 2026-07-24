@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import os
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -11,9 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 try:
     from .asr_to_pause_json import asr_dict_to_pause_output
+    from .praat_waveform import PraatWaveformError, generate_praat_waveform
     from .volc_asr_wav_submit import submit_and_wait
 except ImportError:
     from asr_to_pause_json import asr_dict_to_pause_output
+    from praat_waveform import PraatWaveformError, generate_praat_waveform
     from volc_asr_wav_submit import submit_and_wait
 
 
@@ -25,6 +28,12 @@ class ASRRequest(BaseModel):
 
     api_key: str = Field(min_length=1)
     audio_url: str = Field(min_length=1)
+
+
+class WaveformRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    audio_path: str = Field(min_length=1)
 
 
 def verify_backend_token(
@@ -40,6 +49,22 @@ def verify_backend_token(
 @app.get("/health", dependencies=[Depends(verify_backend_token)])
 def health() -> dict:
     return {"status": "ok"}
+
+
+@app.post("/audio/praat-waveform", dependencies=[Depends(verify_backend_token)])
+async def create_praat_waveform(request: WaveformRequest) -> dict:
+    audio_path = Path(request.audio_path).resolve()
+    if not audio_path.is_file():
+        raise HTTPException(status_code=404, detail="未找到需要生成波形的音频文件")
+
+    try:
+        result = await run_in_threadpool(generate_praat_waveform, audio_path)
+    except PraatWaveformError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Praat 波形生成失败：{exc}") from exc
+
+    return {"status": "success", **result}
 
 
 @app.post("/asr/pause-json", dependencies=[Depends(verify_backend_token)])

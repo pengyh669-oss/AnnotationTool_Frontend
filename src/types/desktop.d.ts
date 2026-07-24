@@ -35,7 +35,8 @@ type DesktopStartupStatus = {
 type DesktopAudioPeaksSnapshot = {
   audioId: string
   state: 'processing' | 'ready' | 'failed'
-  quality: 'none' | 'coarse' | 'final'
+  quality: 'none' | 'final'
+  engine?: 'praat'
   duration?: number
   peaks?: number[][]
   error?: string

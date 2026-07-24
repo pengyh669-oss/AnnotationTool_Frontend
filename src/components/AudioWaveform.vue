@@ -20,7 +20,7 @@ const emit = defineEmits<{
 const audioReady = ref(false)
 const audioError = ref<string | null>(null)
 const waveformState = ref<'processing' | 'ready' | 'failed'>('processing')
-const waveformQuality = ref<'none' | 'coarse' | 'final'>('none')
+const waveformQuality = ref<'none' | 'final'>('none')
 const waveformError = ref<string | null>(null)
 const isPlaying = ref(false)
 const currentTime = ref(0)
@@ -35,13 +35,20 @@ const loopSelectionStart = ref<number | null>(null)
 const loopSelectionEnd = ref<number | null>(null)
 const loopSelectionAnchor = ref<number | null>(null)
 const zoomSelectionMode = ref(false)
+const wheelZoomMode = ref(false)
 const isZoomed = ref(false)
 const selectionStart = ref<number | null>(null)
 const selectionEnd = ref<number | null>(null)
 const selectionAnchor = ref<number | null>(null)
+const visibleStart = ref(0)
+const visibleEnd = ref(0)
+const requestedViewSeconds = ref(10)
 const corpusStore = useCorpusStore()
 
-const ZOOM_WINDOW_SECONDS = 60
+const DEFAULT_VIEW_SECONDS = 10
+const MIN_WHEEL_VIEW_SECONDS = 5
+const MIN_SELECTION_SECONDS = 1
+const WHEEL_ZOOM_FACTOR = 1.2
 
 let wavesurfer: WaveSurfer | null = null
 let mediaElement: HTMLAudioElement | null = null
@@ -73,10 +80,9 @@ const statusText = computed(() => {
   if (audioError.value) return audioError.value
   if (!props.audioUrl) return '请上传音频'
   if (!audioReady.value) return '正在加载音频'
-  if (waveformState.value === 'failed') return '音频可播放，波形生成失败'
-  if (waveformQuality.value === 'final') return '音频与波形已就绪'
-  if (waveformQuality.value === 'coarse') return '粗波形已显示，正在优化'
-  return '音频可播放，正在生成波形'
+  if (waveformState.value === 'failed') return '音频可播放，Praat 波形生成失败'
+  if (waveformQuality.value === 'final') return '音频与 Praat 波形已就绪'
+  return '音频可播放，Praat 正在生成波形'
 })
 
 const currentTurn = computed(() => {
@@ -96,43 +102,97 @@ const skipOptions = [2, 5, 10]
 
 const canSkipBackward = computed(() => audioReady.value && currentTime.value > 0)
 const canSkipForward = computed(() => audioReady.value && duration.value > 0 && currentTime.value < duration.value)
-const canZoom = computed(() => audioReady.value && duration.value >= ZOOM_WINDOW_SECONDS)
+const canZoom = computed(() => audioReady.value && duration.value >= MIN_SELECTION_SECONDS)
 const visibleRange = computed(() => {
-  if (isZoomed.value && selectionStart.value !== null && selectionEnd.value !== null) {
-    return { start: selectionStart.value, end: selectionEnd.value }
-  }
-  return { start: 0, end: duration.value }
+  const safeDuration = Math.max(0, duration.value)
+  const start = Math.max(0, Math.min(visibleStart.value, safeDuration))
+  const fallbackEnd = Math.min(safeDuration, start + Math.min(requestedViewSeconds.value, safeDuration))
+  const end = Math.max(start, Math.min(visibleEnd.value || fallbackEnd, safeDuration))
+  return { start, end }
 })
-const timeRulerTicks = computed(() => {
+const rulerLabelInterval = computed(() => {
+  const range = visibleRange.value
+  const rangeDuration = range.end - range.start
+  if (rangeDuration <= 0) return 1
+
+  const width = waveformRef.value?.clientWidth || 1
+  const minimumInterval = (rangeDuration * 52) / width
+  return [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
+    .find(interval => interval >= minimumInterval) ?? 7200
+})
+const currentViewLabel = computed(() => {
+  const seconds = Math.max(0, visibleRange.value.end - visibleRange.value.start)
+  if (Math.abs(seconds - duration.value) < 0.05 && duration.value > DEFAULT_VIEW_SECONDS) return '全览'
+  if (seconds >= 60) return `${Math.round(seconds / 60)} 分钟`
+  return `${seconds.toFixed(seconds < 10 ? 1 : 0)} 秒`
+})
+const timeRulerLabels = computed(() => {
   const range = visibleRange.value
   const rangeDuration = range.end - range.start
   if (rangeDuration <= 0) return []
 
-  const tickCount = isZoomed.value ? 6 : 5
-  return Array.from({ length: tickCount }, (_, index) => {
-    const ratio = index / (tickCount - 1)
-    return { left: `${ratio * 100}%`, time: range.start + rangeDuration * ratio }
-  })
+  const interval = rulerLabelInterval.value
+  const first = Math.ceil((range.start - 1e-7) / interval) * interval
+  const labels: Array<{ left: string; time: number; align: 'start' | 'center' | 'end' }> = []
+  for (let time = first; time <= range.end + 1e-7; time += interval) {
+    const percentage = ((time - range.start) / rangeDuration) * 100
+    labels.push({
+      left: `${percentage}%`,
+      time,
+      align: percentage < 2 ? 'start' : percentage > 98 ? 'end' : 'center',
+    })
+  }
+  return labels
+})
+const timeRulerGridStyle = computed(() => {
+  const range = visibleRange.value
+  const rangeDuration = range.end - range.start
+  if (rangeDuration <= 0) return {}
+
+  const minorStep = (0.1 / rangeDuration) * 100
+  const majorStep = (1 / rangeDuration) * 100
+  const minorFirst = ((Math.ceil((range.start - 1e-7) * 10) / 10 - range.start) / rangeDuration) * 100
+  const majorFirst = ((Math.ceil(range.start - 1e-7) - range.start) / rangeDuration) * 100
+  return {
+    backgroundSize: `${minorStep}% 5px, ${majorStep}% 10px`,
+    backgroundPosition: `${minorFirst}% 0, ${majorFirst}% 0`,
+  }
+})
+const waveformGridStyle = computed(() => {
+  const range = visibleRange.value
+  const rangeDuration = range.end - range.start
+  if (rangeDuration <= 0) return {}
+
+  const minorStep = (0.1 / rangeDuration) * 100
+  const majorStep = (1 / rangeDuration) * 100
+  const minorFirst = ((Math.ceil((range.start - 1e-7) * 10) / 10 - range.start) / rangeDuration) * 100
+  const majorFirst = ((Math.ceil(range.start - 1e-7) - range.start) / rangeDuration) * 100
+  return {
+    backgroundSize: `${minorStep}% 100%, ${majorStep}% 100%`,
+    backgroundPosition: `${minorFirst}% 0, ${majorFirst}% 0`,
+  }
 })
 const selectionStyle = computed(() => {
-  if (selectionStart.value === null || selectionEnd.value === null || duration.value <= 0) return null
-  const start = (selectionStart.value / duration.value) * 100
-  const end = (selectionEnd.value / duration.value) * 100
+  if (selectionStart.value === null || selectionEnd.value === null) return null
+  const range = visibleRange.value
+  const rangeDuration = range.end - range.start
+  if (rangeDuration <= 0) return null
+  const startTime = Math.max(range.start, selectionStart.value)
+  const endTime = Math.min(range.end, selectionEnd.value)
+  if (endTime < startTime) return null
+  const start = ((startTime - range.start) / rangeDuration) * 100
+  const end = ((endTime - range.start) / rangeDuration) * 100
   return { left: `${start}%`, width: `${end - start}%` }
 })
 const selectionDuration = computed(() => {
   if (selectionStart.value === null || selectionEnd.value === null) return 0
   return Math.max(0, selectionEnd.value - selectionStart.value)
 })
-const selectionEndLabel = computed(() => {
-  if (selectionEnd.value === null) return ''
-  return formatTime(selectionEnd.value)
-})
-const selectionMeetsMinimum = computed(() => selectionDuration.value >= ZOOM_WINDOW_SECONDS)
+const selectionMeetsMinimum = computed(() => selectionDuration.value >= MIN_SELECTION_SECONDS)
 const zoomSelectionMeta = computed(() => {
   if (selectionStart.value === null || selectionEnd.value === null) return ''
-  const status = selectionMeetsMinimum.value ? '已达到 1 分钟' : '不足 1 分钟'
-  return `终点 ${selectionEndLabel.value} · 时长 ${formatTime(selectionDuration.value)} · ${status}`
+  const status = selectionMeetsMinimum.value ? '可截取' : '不足 1 秒'
+  return `终点 ${formatPreciseTime(selectionEnd.value)} · 时长 ${formatPreciseTime(selectionDuration.value)} · ${status}`
 })
 const loopSelectionStyle = computed(() => {
   if (loopSelectionStart.value === null || loopSelectionEnd.value === null) return null
@@ -152,6 +212,18 @@ const loopSelectionStyle = computed(() => {
 const loopRangeLabel = computed(() => {
   if (loopSelectionStart.value === null || loopSelectionEnd.value === null) return ''
   return `${formatTime(loopSelectionStart.value)} - ${formatTime(loopSelectionEnd.value)}`
+})
+const overviewLoopSelectionStyle = computed(() => {
+  if (
+    loopSelectionStart.value === null
+    || loopSelectionEnd.value === null
+    || duration.value <= 0
+  ) return null
+
+  return {
+    left: `${(loopSelectionStart.value / duration.value) * 100}%`,
+    width: `${((loopSelectionEnd.value - loopSelectionStart.value) / duration.value) * 100}%`,
+  }
 })
 
 const speakerColors: Record<string, string> = {
@@ -207,13 +279,20 @@ function getTimelineTime(event: MouseEvent) {
   return range.start + ratio * (range.end - range.start)
 }
 
+function getOverviewTime(event: MouseEvent | PointerEvent) {
+  const track = event.currentTarget as HTMLElement
+  const rect = track.getBoundingClientRect()
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+  return ratio * duration.value
+}
+
 function seekByClick(event: MouseEvent) {
   if (!wavesurfer || !audioReady.value) return
   if (loopSelectionMode.value || suppressNextSeekClick) {
     suppressNextSeekClick = false
     return
   }
-  wavesurfer.setTime(getTimelineTime(event))
+  wavesurfer.setTime(getOverviewTime(event))
 }
 
 function updateHoverTime(event: MouseEvent) {
@@ -227,25 +306,83 @@ function updateHoverTime(event: MouseEvent) {
   showHoverTime.value = true
 }
 
+function updateOverviewHoverTime(event: MouseEvent) {
+  if (!audioReady.value || duration.value <= 0) return
+
+  const track = event.currentTarget as HTMLElement
+  const rect = track.getBoundingClientRect()
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+  hoverPercent.value = ratio * 100
+  hoverTime.value = getOverviewTime(event)
+  showHoverTime.value = true
+}
+
 function hideHoverTime() {
   showHoverTime.value = false
 }
 
+function updateVisibleRange(start: number, end: number) {
+  const safeDuration = Math.max(0, duration.value)
+  visibleStart.value = Math.max(0, Math.min(start, safeDuration))
+  visibleEnd.value = Math.max(visibleStart.value, Math.min(end, safeDuration))
+}
+
+function viewPixelsPerSecond(seconds: number) {
+  const width = waveformRef.value?.clientWidth ?? 0
+  return width > 0 && seconds > 0 ? width / seconds : 0
+}
+
+function applyViewWindow(
+  seconds: number,
+  startTime = visibleRange.value.start,
+  markAsZoomed = true,
+) {
+  if (!wavesurfer?.getDecodedData() || duration.value <= 0) return
+
+  const targetSeconds = Math.max(
+    Math.min(seconds, duration.value),
+    Math.min(MIN_SELECTION_SECONDS, duration.value),
+  )
+  const maxStart = Math.max(0, duration.value - targetSeconds)
+  const targetStart = Math.max(0, Math.min(startTime, maxStart))
+  const pixelsPerSecond = viewPixelsPerSecond(targetSeconds)
+  if (pixelsPerSecond <= 0) return
+
+  requestedViewSeconds.value = targetSeconds
+  isZoomed.value = markAsZoomed
+    || Math.abs(targetSeconds - Math.min(DEFAULT_VIEW_SECONDS, duration.value)) > 0.01
+  wavesurfer.zoom(pixelsPerSecond)
+  updateVisibleRange(targetStart, Math.min(duration.value, targetStart + targetSeconds))
+  window.requestAnimationFrame(() => wavesurfer?.setScrollTime(targetStart))
+}
+
 function resetWaveformZoom() {
-  if (wavesurfer?.getDecodedData()) {
-    wavesurfer.zoom(0)
-    wavesurfer.setScroll(0)
-  }
-  isZoomed.value = false
+  wheelZoomMode.value = false
+  zoomSelectionMode.value = false
+  selectionAnchor.value = null
   selectionStart.value = null
   selectionEnd.value = null
+  wavesurfer?.toggleInteraction(true)
+
+  if (wavesurfer?.getDecodedData() && duration.value > 0) {
+    const targetSeconds = Math.min(DEFAULT_VIEW_SECONDS, duration.value)
+    const start = Math.max(0, Math.min(currentTime.value, duration.value - targetSeconds))
+    applyViewWindow(targetSeconds, start, false)
+  } else {
+    requestedViewSeconds.value = DEFAULT_VIEW_SECONDS
+    updateVisibleRange(0, 0)
+    isZoomed.value = false
+  }
 }
 
 function startZoomSelection() {
   if (!canZoom.value || !wavesurfer) return
 
   stopManualLoop(false)
-  resetWaveformZoom()
+  wheelZoomMode.value = false
+  selectionStart.value = null
+  selectionEnd.value = null
+  selectionAnchor.value = null
   zoomSelectionMode.value = true
   wavesurfer.toggleInteraction(false)
 }
@@ -262,10 +399,14 @@ function getSelectionTime(event: PointerEvent) {
   const track = event.currentTarget as HTMLElement
   const rect = track.getBoundingClientRect()
   const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
-  return ratio * duration.value
+  const range = visibleRange.value
+  return range.start + ratio * (range.end - range.start)
 }
 
 function getLoopSelectionTime(event: PointerEvent) {
+  const target = event.currentTarget as HTMLElement
+  if (target.classList.contains('progress-track')) return getOverviewTime(event)
+
   const track = event.currentTarget as HTMLElement
   const rect = track.getBoundingClientRect()
   const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
@@ -291,6 +432,7 @@ function startManualLoopSelection() {
   if (!wavesurfer || !audioReady.value || duration.value <= 0) return
 
   annotationLoop = null
+  wheelZoomMode.value = false
   if (zoomSelectionMode.value) {
     cancelZoomSelection()
   }
@@ -382,24 +524,64 @@ function finishZoomSelection(event: PointerEvent) {
   selectionEnd.value = end
   selectionAnchor.value = null
 
-  if (selectedDuration < ZOOM_WINDOW_SECONDS) {
+  if (selectedDuration < MIN_SELECTION_SECONDS) {
     return
   }
 
   zoomSelectionMode.value = false
-  isZoomed.value = true
   wavesurfer.toggleInteraction(true)
-  wavesurfer.zoom(Math.max(1, wavesurfer.getWidth() / selectedDuration))
-  window.requestAnimationFrame(() => wavesurfer?.setScrollTime(start))
+  applyViewWindow(selectedDuration, start, true)
+}
+
+function toggleWheelZoomMode() {
+  if (!audioReady.value || duration.value <= 0) return
+  wheelZoomMode.value = !wheelZoomMode.value
+  if (!wheelZoomMode.value) return
+
+  if (zoomSelectionMode.value) cancelZoomSelection()
+  stopManualLoop(false)
+}
+
+function handleWaveformWheel(event: WheelEvent) {
+  if (!wheelZoomMode.value || !wavesurfer || duration.value <= 0) return
+  event.preventDefault()
+
+  const range = visibleRange.value
+  const currentSeconds = Math.max(0.001, range.end - range.start)
+  const zoomingOut = event.deltaY > 0
+  const minimum = Math.min(MIN_WHEEL_VIEW_SECONDS, duration.value)
+  const nextSeconds = Math.max(
+    minimum,
+    Math.min(duration.value, currentSeconds * (zoomingOut ? WHEEL_ZOOM_FACTOR : 1 / WHEEL_ZOOM_FACTOR)),
+  )
+  if (Math.abs(nextSeconds - currentSeconds) < 0.001) return
+
+  const stage = event.currentTarget as HTMLElement
+  const rect = stage.getBoundingClientRect()
+  const mouseRatio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+  const anchorTime = isPlaying.value
+    ? currentTime.value
+    : range.start + mouseRatio * currentSeconds
+  const anchorRatio = isPlaying.value
+    ? Math.max(0, Math.min(1, (currentTime.value - range.start) / currentSeconds))
+    : mouseRatio
+  const nextStart = anchorTime - anchorRatio * nextSeconds
+
+  applyViewWindow(nextSeconds, nextStart, true)
 }
 
 function resetAudioState() {
   annotationLoop = null
   stopManualLoop(false)
   stopSkipRepeat()
+  wheelZoomMode.value = false
   zoomSelectionMode.value = false
   selectionAnchor.value = null
-  resetWaveformZoom()
+  selectionStart.value = null
+  selectionEnd.value = null
+  requestedViewSeconds.value = DEFAULT_VIEW_SECONDS
+  updateVisibleRange(0, 0)
+  isZoomed.value = false
   audioReady.value = false
   audioError.value = null
   waveformState.value = 'processing'
@@ -408,6 +590,34 @@ function resetAudioState() {
   setPlaying(false)
   currentTime.value = 0
   duration.value = 0
+}
+
+function renderPraatPeaks(
+  peaks: number[][],
+  peakDuration: number,
+  loadToken: number,
+  audioUrl: string,
+) {
+  if (loadToken !== audioLoadToken || !wavesurfer) return
+  const instance = wavesurfer
+  waveformState.value = 'processing'
+  waveformQuality.value = 'none'
+  waveformError.value = null
+
+  void instance.load(audioUrl, peaks, peakDuration).then(() => {
+    if (loadToken !== audioLoadToken || wavesurfer !== instance) return
+    duration.value = peakDuration
+    waveformState.value = 'ready'
+    waveformQuality.value = 'final'
+    createRegions()
+    resetWaveformZoom()
+  }).catch(error => {
+    if (loadToken !== audioLoadToken || wavesurfer !== instance) return
+    console.error('[audio] Praat 波形绘制失败：', error)
+    waveformState.value = 'failed'
+    waveformQuality.value = 'none'
+    waveformError.value = error instanceof Error ? error.message : 'Praat 波形绘制失败'
+  })
 }
 
 function applyPeakSnapshot(
@@ -421,8 +631,7 @@ function applyPeakSnapshot(
   waveformError.value = snapshot.error ?? null
   if (snapshot.duration && Number.isFinite(snapshot.duration)) duration.value = snapshot.duration
   if (snapshot.peaks?.length && snapshot.duration) {
-    wavesurfer.setOptions({ peaks: snapshot.peaks, duration: snapshot.duration })
-    createRegions()
+    renderPraatPeaks(snapshot.peaks, snapshot.duration, loadToken, props.audioUrl)
   }
 }
 
@@ -475,30 +684,21 @@ async function loadAudioSource(audioUrl: string) {
       return
     }
     if (peakResult.peaks?.length && peakResult.duration) {
-      waveformState.value = 'ready'
-      waveformQuality.value = 'final'
-      wavesurfer.setOptions({ peaks: peakResult.peaks, duration: peakResult.duration })
+      renderPraatPeaks(peakResult.peaks, peakResult.duration, loadToken, audioUrl)
       return
     }
   } catch (error) {
-    if (isDesktopAudio) {
-      console.warn('[audio] 波形数据加载失败，音频播放不受影响：', error)
-      waveformState.value = 'failed'
-      waveformQuality.value = 'none'
-      waveformError.value = error instanceof Error ? error.message : '波形生成失败'
-      return
-    }
-    console.warn('[audio] 波形数据加载失败，保留非桌面模式原有加载路径：', error)
+    console.warn('[audio] Praat 波形数据加载失败，音频播放不受影响：', error)
+    waveformState.value = 'failed'
+    waveformQuality.value = 'none'
+    waveformError.value = error instanceof Error ? error.message : 'Praat 波形生成失败'
+    return
   }
 
   if (loadToken !== audioLoadToken || !wavesurfer) return
-
-  void wavesurfer.load(audioUrl).catch((error) => {
-    console.error('[audio] 音频加载失败：', error)
-    if (loadToken !== audioLoadToken) return
-    audioReady.value = false
-    audioError.value = props.audioName ? `音频加载失败：${props.audioName}` : '音频加载失败，请重新上传'
-  })
+  waveformState.value = 'failed'
+  waveformQuality.value = 'none'
+  waveformError.value = 'Praat 未返回可显示的波形数据'
 }
 
 function handleKeyboard(event: KeyboardEvent) {
@@ -524,6 +724,13 @@ function formatTime(value: number) {
   const minutes = Math.floor(safeValue / 60)
   const seconds = Math.floor(safeValue % 60)
   return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
+function formatPreciseTime(value: number) {
+  const safeValue = Number.isFinite(value) ? Math.max(0, value) : 0
+  const minutes = Math.floor(safeValue / 60)
+  const seconds = safeValue - minutes * 60
+  return `${minutes}:${seconds.toFixed(1).padStart(4, '0')}`
 }
 
 function createRegions() {
@@ -643,13 +850,16 @@ onMounted(() => {
 
   wavesurfer = WaveSurfer.create({
     container: waveformRef.value,
-    waveColor: '#cdc3b5',
-    progressColor: '#2f7fd3',
-    cursorColor: 'transparent',
-    height: 62,
-    barGap: 1,
-    barWidth: 2,
-    barRadius: 2,
+    waveColor: '#464b52',
+    progressColor: '#20242a',
+    cursorColor: '#e34d43',
+    cursorWidth: 1.5,
+    height: 76,
+    minPxPerSec: Math.max(1, waveformRef.value.clientWidth / DEFAULT_VIEW_SECONDS),
+    fillParent: true,
+    autoScroll: true,
+    autoCenter: false,
+    hideScrollbar: true,
     normalize: true,
     media: mediaElement,
     plugins: [regions],
@@ -676,6 +886,15 @@ onMounted(() => {
 
   wavesurfer.on('seeking', time => {
     updatePlaybackTime(time)
+  })
+
+  wavesurfer.on('scroll', (start, end) => {
+    updateVisibleRange(start, end)
+  })
+
+  wavesurfer.on('resize', () => {
+    const range = visibleRange.value
+    applyViewWindow(requestedViewSeconds.value, range.start, isZoomed.value)
   })
 
   wavesurfer.on('play', () => {
@@ -705,29 +924,25 @@ onMounted(() => {
 })
 
 const timelineProgressPercent = computed(() => {
-  const range = visibleRange.value
-  const rangeDuration = range.end - range.start
-  if (rangeDuration <= 0) return 0
-  return Math.min(100, Math.max(0, ((currentTime.value - range.start) / rangeDuration) * 100))
+  if (duration.value <= 0) return 0
+  return Math.min(100, Math.max(0, (currentTime.value / duration.value) * 100))
 })
 
 const visibleProgressRegions = computed(() => {
-  const range = visibleRange.value
-  const rangeDuration = range.end - range.start
-  if (rangeDuration <= 0) return []
+  if (duration.value <= 0) return []
 
   return corpusStore.turns
     .filter(t => t.startTime !== null && t.endTime !== null)
     .map(t => ({
       ...t,
-      start: Math.max(t.startTime!, range.start),
-      end: Math.min(t.endTime!, range.end),
+      start: Math.max(t.startTime!, 0),
+      end: Math.min(t.endTime!, duration.value),
     }))
     .filter(t => t.end > t.start)
     .map(t => ({
       id: t.id,
-      left: (((t.start - range.start) / rangeDuration) * 100).toFixed(2) + '%',
-      width: (((t.end - t.start) / rangeDuration) * 100).toFixed(2) + '%',
+      left: ((t.start / duration.value) * 100).toFixed(2) + '%',
+      width: (((t.end - t.start) / duration.value) * 100).toFixed(2) + '%',
       label: t.rawTime || '',
     }))
 })
@@ -806,13 +1021,26 @@ onBeforeUnmount(() => {
 
       <div class="waveform-body">
         <div
+          class="time-ruler"
+          :class="{ zoomed: isZoomed }"
+          :style="timeRulerGridStyle"
+          aria-label="波形时间刻度，每 0.1 秒一个小刻度"
+        >
+          <span
+            v-for="tick in timeRulerLabels"
+            :key="tick.time"
+            class="time-ruler-tick"
+            :class="`align-${tick.align}`"
+            :style="{ left: tick.left }"
+          >{{ formatTime(tick.time) }}</span>
+        </div>
+        <div
           class="waveform-stage"
           @mousemove="updateHoverTime"
           @mouseleave="hideHoverTime"
+          @wheel="handleWaveformWheel"
         >
-          <div class="waveform-bg-lines" aria-hidden="true">
-            <span v-for="i in 9" :key="i" class="bg-line" :style="{ left: (i * 10) + '%' }"></span>
-          </div>
+          <div class="waveform-bg-lines" :style="waveformGridStyle" aria-hidden="true"></div>
           <div ref="waveformRef" class="waveform"></div>
           <div
             v-if="zoomSelectionMode"
@@ -830,14 +1058,14 @@ onBeforeUnmount(() => {
             >
               <span>{{ zoomSelectionMeta }}</span>
             </div>
-            <span v-else class="zoom-selection-hint">在波形上拖动，截取 1 分钟</span>
+            <span v-else class="zoom-selection-hint">在当前波形上拖动，最少截取 1 秒</span>
           </div>
           <div
             v-if="showHoverTime"
             class="waveform-tooltip"
             :style="{ left: hoverPercent + '%' }"
           >
-            {{ formatTime(hoverTime) }}
+            {{ formatPreciseTime(hoverTime) }}
           </div>
           <div
             v-if="loopSelectionMode"
@@ -856,7 +1084,7 @@ onBeforeUnmount(() => {
         <div
           class="progress-track"
           @click="seekByClick"
-          @mousemove="updateHoverTime"
+          @mousemove="updateOverviewHoverTime"
           @mouseleave="hideHoverTime"
           @pointerdown="beginManualLoopSelection"
           @pointermove="updateManualLoopSelection"
@@ -865,7 +1093,7 @@ onBeforeUnmount(() => {
         >
           <div class="progress-rail">
             <div class="progress-fill" :style="{ width: timelineProgressPercent + '%' }"></div>
-            <div v-if="loopSelectionStyle" class="progress-loop-range" :style="loopSelectionStyle"></div>
+            <div v-if="overviewLoopSelectionStyle" class="progress-loop-range" :style="overviewLoopSelectionStyle"></div>
             <div class="progress-regions" aria-hidden="true">
               <span
                 v-for="region in visibleProgressRegions"
@@ -877,14 +1105,6 @@ onBeforeUnmount(() => {
             </div>
             <div class="progress-thumb" :style="{ left: timelineProgressPercent + '%' }"></div>
           </div>
-        </div>
-        <div class="time-ruler" :class="{ zoomed: isZoomed }" aria-label="波形时间刻度">
-          <span
-            v-for="tick in timeRulerTicks"
-            :key="tick.left"
-            class="time-ruler-tick"
-            :style="{ left: tick.left }"
-          >{{ formatTime(tick.time) }}</span>
         </div>
       </div>
 
@@ -972,11 +1192,26 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          class="wheel-zoom-btn"
+          :class="{ active: wheelZoomMode }"
+          type="button"
+          :disabled="!audioReady"
+          :title="wheelZoomMode ? '缩放已开启：在波形上滚动鼠标滚轮；最小 5 秒，最大完整音频' : '点击后，在波形上滚动鼠标滚轮调整显示时间范围'"
+          @click="toggleWheelZoomMode"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M8 1.5v13M5.5 4 8 1.5 10.5 4M5.5 12 8 14.5l2.5-2.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M2 8h12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          视窗缩放 · {{ currentViewLabel }}
+        </button>
+
+        <button
           class="zoom-btn"
           :class="{ active: zoomSelectionMode }"
           type="button"
           :disabled="!canZoom"
-          :title="canZoom ? '在原始波形上拖动截取一段 1 分钟的音频细节' : '音频时长不足 1 分钟，无法放大截取'"
+          :title="canZoom ? '在当前波形上拖动截取音频细节，最短 1 秒' : '音频时长不足 1 秒，无法放大截取'"
           @click="zoomSelectionMode ? cancelZoomSelection() : startZoomSelection()"
         >
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
@@ -990,7 +1225,7 @@ onBeforeUnmount(() => {
           class="restore-zoom-btn"
           type="button"
           @click="resetWaveformZoom"
-        >恢复全览</button>
+        >恢复 10 秒</button>
 
       </div>
     </div>
@@ -1154,7 +1389,7 @@ onBeforeUnmount(() => {
 
 .waveform-stage {
   position: relative;
-  min-height: 72px;
+  min-height: 86px;
   overflow: visible;
   padding: 6px 0 4px;
 }
@@ -1164,21 +1399,17 @@ onBeforeUnmount(() => {
   inset: 10px 0 4px;
   z-index: 0;
   pointer-events: none;
-}
-
-.bg-line {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: rgb(36 42 54 / 5%);
+  background-image:
+    linear-gradient(to right, rgb(36 42 54 / 4%) 0 1px, transparent 1px),
+    linear-gradient(to right, rgb(36 42 54 / 9%) 0 1px, transparent 1px);
+  background-repeat: repeat-x;
 }
 
 .waveform {
   position: relative;
   z-index: 1;
   width: 100%;
-  min-height: 62px;
+  min-height: 76px;
   padding: 0;
 }
 
@@ -1307,9 +1538,14 @@ onBeforeUnmount(() => {
 
 .time-ruler {
   position: relative;
-  height: 19px;
-  margin-top: 1px;
+  height: 24px;
+  margin-bottom: 1px;
   border-top: 1px solid rgb(36 42 54 / 8%);
+  background-image:
+    linear-gradient(to right, rgb(36 42 54 / 24%) 0 1px, transparent 1px),
+    linear-gradient(to right, rgb(36 42 54 / 48%) 0 1px, transparent 1px);
+  background-repeat: repeat-x;
+  background-position-y: 0;
   color: #8b95a5;
   font-size: 10px;
   font-variant-numeric: tabular-nums;
@@ -1321,16 +1557,16 @@ onBeforeUnmount(() => {
 
 .time-ruler-tick {
   position: absolute;
-  top: 4px;
+  top: 11px;
   transform: translateX(-50%);
   white-space: nowrap;
 }
 
-.time-ruler-tick:first-child {
+.time-ruler-tick.align-start {
   transform: none;
 }
 
-.time-ruler-tick:last-child {
+.time-ruler-tick.align-end {
   transform: translateX(-100%);
 }
 
@@ -1408,6 +1644,7 @@ onBeforeUnmount(() => {
 .skip-back svg,
 .skip-forward svg,
 .loop-btn svg,
+.wheel-zoom-btn svg,
 .zoom-btn svg {
   width: 12px;
   height: 12px;
@@ -1455,6 +1692,7 @@ onBeforeUnmount(() => {
 }
 
 .loop-btn,
+.wheel-zoom-btn,
 .zoom-btn,
 .restore-zoom-btn {
   display: inline-flex;
@@ -1476,6 +1714,8 @@ onBeforeUnmount(() => {
 
 .loop-btn:hover:not(:disabled),
 .loop-btn.active,
+.wheel-zoom-btn:hover:not(:disabled),
+.wheel-zoom-btn.active,
 .zoom-btn:hover:not(:disabled),
 .zoom-btn.active {
   border-color: #2f7fd3;
@@ -1484,6 +1724,7 @@ onBeforeUnmount(() => {
 }
 
 .loop-btn:disabled,
+.wheel-zoom-btn:disabled,
 .zoom-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
